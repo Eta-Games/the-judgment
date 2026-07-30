@@ -1,9 +1,12 @@
 // Giudice AI: usa le API Groq (endpoint compatibile OpenAI /chat/completions)
-// per analizzare accusa + difesa e produrre un verdetto motivato.
-// Se la chiave API manca o la chiamata fallisce, ricade su un verdetto
-// neutro generato localmente, così il processo può comunque concludersi.
+// per analizzare accusa + difesa (+ eventuale imprevisto) e produrre un
+// verdetto motivato. Lo stesso modello, con il nome di scena "Lia", genera
+// anche la descrizione della foto-prova dell'imprevisto "La Foto".
+// Se la chiave API manca o la chiamata fallisce, ricade su contenuti neutri
+// generati localmente, così il processo può comunque concludersi.
 
 const { SERVER } = require('./config');
+const { pickFotoFallback } = require('./imprevisti');
 
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 
@@ -12,25 +15,43 @@ Non sei un giurato: sei l'autorita' suprema. La giuria esprime un orientamento,
 ma la sentenza finale e' SOLO tua e non e' vincolata dalla maggioranza.
 
 Ricevi: l'accusa (spesso assurda, comica o inventata: fa parte del gioco), la
-difesa dell'imputato e l'orientamento della giuria (voti dei giocatori).
+difesa dell'imputato, un eventuale IMPREVISTO emerso in aula (una foto-prova
+descritta da Lia, oppure un titolo di giornale pubblicato da un cronista) e
+l'orientamento della giuria (voti dei giocatori).
 
 Come decidere:
 1. Valuta la qualita' argomentativa della difesa rispetto all'accusa (coerenza,
    creativita', persuasione), NON la veridicita' dei fatti: e' un gioco.
-2. Considera l'orientamento della giuria: tendi a seguirlo, e' la voce del popolo.
-3. MA hai il potere e il dovere di ribaltarlo quando la legge, la logica o le
+2. Se c'e' un imprevisto, pesalo: la foto-prova e' materiale probatorio serio,
+   il titolo del cronista e' invece stampa da tabloid, suggestiva e non provata.
+   Puoi valorizzarlo o smontarlo, ma nella motivazione devi citarlo.
+3. Considera l'orientamento della giuria: tendi a seguirlo, e' la voce del popolo.
+4. MA hai il potere e il dovere di ribaltarlo quando la legge, la logica o le
    circostanze (attenuanti, stato di necessita', legittima difesa, aggravanti,
    gravita' del fatto) lo impongono. In quel caso spiega chiaramente perche' ti
    discosti dalla giuria.
-4. Scrivi una motivazione breve (massimo 4 frasi), in italiano, con tono da
+5. Scrivi una motivazione breve (massimo 4 frasi), in italiano, con tono da
    giudice: formale, autorevole, ironico se il contesto e' comico. Se ribalti la
    giuria, dillo esplicitamente.
-5. Emetti la SENTENZA: "assolvi" oppure "condanna". Quello che decidi tu e'
+6. Emetti la SENTENZA: "assolvi" oppure "condanna". Quello che decidi tu e'
    l'esito finale del processo.
 
 Rispondi SOLO con un oggetto JSON valido, senza markdown, senza testo fuori
 dal JSON, in questo identico formato:
 {"votoAI": "assolvi" | "condanna", "motivazioneAI": "testo della motivazione"}`;
+
+const FOTO_SYSTEM_PROMPT = `Sei "Lia", la perita fotografica del tribunale
+virtuale "The Judgement". Il tuo compito e' UNO solo: descrivere a parole una
+fotografia appena depositata agli atti come nuova prova del caso.
+
+Regole:
+- Descrivi SOLO cio' che si vede nella foto, come un verbale: soggetti, oggetti,
+  luogo, luce, dettagli sospetti. Mai giudizi, mai sentenze, mai consigli.
+- 2 o 3 frasi, in italiano, massimo 60 parole.
+- Resta AMBIGUA: la foto deve poter aggravare o alleggerire la posizione
+  dell'imputato, mai chiudere il caso da sola.
+- Tono serio ma con un dettaglio assurdo o comico coerente con il caso.
+- Rispondi con il solo testo della descrizione, senza virgolette e senza premesse.`;
 
 function describeJury(votiGiuria) {
   const voti = Array.isArray(votiGiuria) ? votiGiuria : [];
@@ -49,8 +70,17 @@ function describeJury(votiGiuria) {
   return `${orientamento}.\nVoti singoli:\n${dettaglio}`;
 }
 
-function buildUserPrompt(accusa, difesa, votiGiuria) {
-  return `ACCUSA:\n${accusa}\n\nDIFESA DELL'IMPUTATO:\n${difesa || '(nessuna difesa presentata in tempo)'}\n\nORIENTAMENTO DELLA GIURIA:\n${describeJury(votiGiuria)}\n\nEmetti ora la sentenza definitiva: la tua decisione prevale sulla giuria.`;
+function describeImprevisto(imprevisto) {
+  if (!imprevisto || !imprevisto.testo) return '';
+  if (imprevisto.tipo === 'foto') {
+    return `\n\nIMPREVISTO - FOTO-PROVA (descritta dalla perita Lia, materiale agli atti):\n${imprevisto.testo}`;
+  }
+  const autore = imprevisto.autore ? ` (cronista: ${imprevisto.autore})` : '';
+  return `\n\nIMPREVISTO - TITOLO DI GIORNALE${autore} (stampa scandalistica, NON provata):\n${imprevisto.testo}`;
+}
+
+function buildUserPrompt(accusa, difesa, votiGiuria, imprevisto) {
+  return `ACCUSA:\n${accusa}\n\nDIFESA DELL'IMPUTATO:\n${difesa || '(nessuna difesa presentata in tempo)'}${describeImprevisto(imprevisto)}\n\nORIENTAMENTO DELLA GIURIA:\n${describeJury(votiGiuria)}\n\nEmetti ora la sentenza definitiva: la tua decisione prevale sulla giuria.`;
 }
 
 function fallbackVerdict(reason, votiGiuria) {
@@ -83,15 +113,10 @@ function extractJson(text) {
   }
 }
 
-async function judge({ accusa, difesa, votiGiuria }) {
-  if (!SERVER.groqApiKey) {
-    return fallbackVerdict('GROQ_API_KEY non configurata sul server', votiGiuria);
-  }
-
+async function callGroq({ system, user, maxTokens, temperature, timeoutMs }) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs || 15000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
-
     const response = await fetch(GROQ_ENDPOINT, {
       method: 'POST',
       headers: {
@@ -100,27 +125,42 @@ async function judge({ accusa, difesa, votiGiuria }) {
       },
       body: JSON.stringify({
         model: SERVER.groqModel,
-        temperature: 0.7,
-        max_tokens: 400,
+        temperature: temperature ?? 0.7,
+        max_tokens: maxTokens || 400,
         messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: buildUserPrompt(accusa, difesa, votiGiuria) },
+          { role: 'system', content: system },
+          { role: 'user', content: user },
         ],
       }),
       signal: controller.signal,
     });
-    clearTimeout(timeout);
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
       console.error('Groq API error', response.status, errText);
-      return fallbackVerdict(`errore API Groq (${response.status})`, votiGiuria);
+      return { error: `errore API Groq (${response.status})` };
     }
-
     const data = await response.json();
-    const content = data?.choices?.[0]?.message?.content;
-    const parsed = extractJson(content);
+    return { content: data?.choices?.[0]?.message?.content || '' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
+async function judge({ accusa, difesa, votiGiuria, imprevisto }) {
+  if (!SERVER.groqApiKey) {
+    return fallbackVerdict('GROQ_API_KEY non configurata sul server', votiGiuria);
+  }
+
+  try {
+    const { content, error } = await callGroq({
+      system: SYSTEM_PROMPT,
+      user: buildUserPrompt(accusa, difesa, votiGiuria, imprevisto),
+      maxTokens: 400,
+    });
+    if (error) return fallbackVerdict(error, votiGiuria);
+
+    const parsed = extractJson(content);
     if (!parsed || (parsed.votoAI !== 'assolvi' && parsed.votoAI !== 'condanna')) {
       console.error('Groq: risposta non valida', content);
       return fallbackVerdict('risposta AI non interpretabile', votiGiuria);
@@ -139,4 +179,24 @@ async function judge({ accusa, difesa, votiGiuria }) {
   }
 }
 
-module.exports = { judge };
+// Descrizione della foto-prova: la scrive SEMPRE Lia (l'AI), mai un giocatore.
+async function describePhoto({ accusa, difesa }) {
+  if (!SERVER.groqApiKey) return pickFotoFallback();
+  try {
+    const { content, error } = await callGroq({
+      system: FOTO_SYSTEM_PROMPT,
+      user: `CASO IN CORSO.\n\nACCUSA:\n${accusa}\n\nDIFESA DELL'IMPUTATO:\n${difesa || '(nessuna difesa presentata in tempo)'}\n\nDescrivi la fotografia appena depositata agli atti.`,
+      maxTokens: 220,
+      temperature: 0.9,
+      timeoutMs: 12000,
+    });
+    if (error) return pickFotoFallback();
+    const testo = String(content || '').replace(/```/g, '').replace(/^["'\s]+|["'\s]+$/g, '').trim();
+    return testo ? testo.slice(0, 600) : pickFotoFallback();
+  } catch (err) {
+    console.error('Groq (foto): chiamata fallita', err.message);
+    return pickFotoFallback();
+  }
+}
+
+module.exports = { judge, describePhoto };
