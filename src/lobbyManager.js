@@ -544,7 +544,15 @@ function createLobbyManager(io) {
       io.to(lobby.code).emit(EVENTS.ERROR, {
         message: 'Il round è stato interrotto perché un partecipante chiave si è disconnesso: si passa al prossimo.',
       });
-      if (lobby.match) {
+      if (lobby.players.size < LIMITS.minPlayersFloor) {
+        lobby.match = null;
+        lobby.state = 'lobby';
+        io.to(lobby.code).emit(EVENTS.LOBBY_RETURN, {
+          code: lobby.code,
+          players: playersArray(lobby),
+          settings: { ...lobby.settings, hostId: lobby.hostId },
+        });
+      } else if (lobby.match) {
         lobby.match.roundIndex += 1;
         setTimeout(() => startRound(lobby), TIMERS.nextRoundDelayMs);
       }
