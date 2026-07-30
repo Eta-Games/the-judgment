@@ -12,6 +12,7 @@
 const { EVENTS, TIMERS, TIMER_SETTINGS, LIMITS } = require('./config');
 const { generateCode, sanitizeText, sanitizeNickname, createRateLimiter, pickRandom, createPausableTimer } = require('./utils');
 const groqJudge = require('./groqJudge');
+const { pickGiornalistaTemplate, composeGiornalistaText } = require('./imprevisti');
 
 const allowSubmit = createRateLimiter(LIMITS.submitCooldownMs);
 
@@ -270,7 +271,7 @@ function createLobbyManager(io) {
     }
     const accusatoreId = pickRandom(candidates);
 
-    lobby.trial = { imputatoId, accusatoreId, accusa: null, difesa: null, votes: new Map() };
+    lobby.trial = { imputatoId, accusatoreId, accusa: null, difesa: null, votes: new Map(), imprevisto: null };
 
     const roundNumber = match.roundIndex + 1;
     const totalRounds = match.order.length;
@@ -314,10 +315,100 @@ function createLobbyManager(io) {
 
     setTimeout(() => {
       if (!lobby.trial || lobby.trial !== trial) return;
-      const timer = createPausableTimer(lobby.settings.votoSeconds * 1000, () => finalizeVoting(lobby));
-      setActiveTimer(lobby, 'voto', timer);
-      io.to(lobby.code).emit(EVENTS.TRIAL_VOTING_PHASE, { endsAt: timer.endsAt() });
+      maybeStartImprevisto(lobby, trial);
     }, TIMERS.postDifesaDelayMs);
+  }
+
+  // ---------------------------------------------------------------------------
+  // IMPREVISTI: dopo la difesa, con una certa probabilità, irrompe in aula un
+  // colpo di scena prima del voto. Due tipi:
+  //   - 'foto'        -> descrizione di una foto-prova scritta SEMPRE da Lia (AI)
+  //   - 'giornalista' -> un giocatore casuale (mai l'imputato) riempie gli spazi
+  //                      vuoti di un titolo di giornale già scritto
+  // Il contenuto dell'imprevisto finisce negli atti e viene passato al giudice.
+  // ---------------------------------------------------------------------------
+  function startVotingPhase(lobby, trial) {
+    if (!lobby.trial || lobby.trial !== trial) return;
+    const timer = createPausableTimer(lobby.settings.votoSeconds * 1000, () => finalizeVoting(lobby));
+    setActiveTimer(lobby, 'voto', timer);
+    io.to(lobby.code).emit(EVENTS.TRIAL_VOTING_PHASE, { endsAt: timer.endsAt() });
+  }
+
+  function maybeStartImprevisto(lobby, trial) {
+    const chance = typeof TIMERS.imprevistoChance === 'number' ? TIMERS.imprevistoChance : 0.35;
+    const cronisti = [...lobby.players.keys()].filter((id) => id !== trial.imputatoId);
+    if (Math.random() >= chance || cronisti.length === 0) {
+      return startVotingPhase(lobby, trial);
+    }
+
+    const tipo = Math.random() < 0.5 ? 'foto' : 'giornalista';
+    if (tipo === 'foto') return startImprevistoFoto(lobby, trial);
+    return startImprevistoGiornalista(lobby, trial, pickRandom(cronisti));
+  }
+
+  async function startImprevistoFoto(lobby, trial) {
+    lobby.activePhase = 'imprevisto';
+    io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_PENDING, { tipo: 'foto' });
+
+    let testo;
+    try {
+      testo = await groqJudge.describePhoto({ accusa: trial.accusa, difesa: trial.difesa });
+    } catch (err) {
+      console.error('Errore generando la foto-prova:', err);
+      testo = null;
+    }
+    if (!lobby.trial || lobby.trial !== trial) return;
+
+    trial.imprevisto = { tipo: 'foto', testo: testo || 'La foto depositata agli atti è troppo sfocata: non si distingue nulla di utile.' };
+    io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_REVEAL, { ...trial.imprevisto });
+    setTimeout(() => startVotingPhase(lobby, trial), TIMERS.postImprevistoDelayMs || 1800);
+  }
+
+  function startImprevistoGiornalista(lobby, trial, cronistaId) {
+    const cronista = lobby.players.get(cronistaId);
+    if (!cronista) return startVotingPhase(lobby, trial);
+
+    const template = pickGiornalistaTemplate();
+    trial.imprevisto = { tipo: 'giornalista', testo: null, autore: cronista.nome, cronistaId, template };
+
+    const seconds = TIMERS.imprevistoGiornalistaSeconds || 45;
+    const timer = createPausableTimer(seconds * 1000, () => submitGiornalista(lobby, cronistaId, []));
+    setActiveTimer(lobby, 'imprevisto', timer);
+
+    io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_PENDING, { tipo: 'giornalista', autore: cronista.nome, endsAt: timer.endsAt() });
+    io.to(cronistaId).emit(EVENTS.TRIAL_IMPREVISTO_GIORNALISTA_TURN, {
+      parts: template.parts,
+      blanks: template.blanks,
+      endsAt: timer.endsAt(),
+    });
+  }
+
+  function submitGiornalista(lobby, submitterId, blanks) {
+    const trial = lobby.trial;
+    if (!trial || lobby.activePhase !== 'imprevisto') return;
+    const imprevisto = trial.imprevisto;
+    if (!imprevisto || imprevisto.tipo !== 'giornalista' || imprevisto.cronistaId !== submitterId || imprevisto.testo) return;
+
+    clearActiveTimer(lobby);
+    const puliti = (Array.isArray(blanks) ? blanks : []).map((b) => sanitizeText(String(b || ''), 120));
+    imprevisto.testo = composeGiornalistaText(imprevisto.template.parts, puliti);
+
+    io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_REVEAL, {
+      tipo: 'giornalista',
+      testo: imprevisto.testo,
+      autore: imprevisto.autore,
+    });
+    setTimeout(() => startVotingPhase(lobby, trial), TIMERS.postImprevistoDelayMs || 1800);
+  }
+
+  function handleGiornalistaSubmit(socket, payload = {}) {
+    const lobby = currentLobby(socket);
+    if (!lobby || !lobby.trial) return sendError(socket, 'Nessun processo in corso.');
+    if (lobby.activePhase !== 'imprevisto') return sendError(socket, 'Non è il momento di pubblicare.');
+    const imprevisto = lobby.trial.imprevisto;
+    if (!imprevisto || imprevisto.cronistaId !== socket.id) return sendError(socket, 'Non sei tu il cronista di questo round.');
+    if (!allowSubmit(socket.id)) return sendError(socket, 'Rallenta un attimo.');
+    submitGiornalista(lobby, socket.id, payload.blanks);
   }
 
   function jurySize(lobby) {
@@ -340,7 +431,7 @@ function createLobbyManager(io) {
 
     let aiResult;
     try {
-      aiResult = await groqJudge.judge({ accusa: trial.accusa, difesa: trial.difesa, votiGiuria });
+      aiResult = await groqJudge.judge({ accusa: trial.accusa, difesa: trial.difesa, votiGiuria, imprevisto: trial.imprevisto });
     } catch (err) {
       console.error('Errore imprevisto nel giudice AI:', err);
       aiResult = { votoAI: 'assolvi', motivazioneAI: 'Errore interno del giudice AI: beneficio del dubbio concesso.' };
@@ -384,6 +475,9 @@ function createLobbyManager(io) {
         io.to(socketId).emit(EVENTS.TRIAL_VERDICT, {
           accusa: trial.accusa,
           difesa: trial.difesa,
+          imprevisto: trial.imprevisto
+            ? { tipo: trial.imprevisto.tipo, testo: trial.imprevisto.testo, autore: trial.imprevisto.autore }
+            : null,
           votiGiuria: votiGiuriaPerDestinatario,
           votoAI: aiResult.votoAI,
           motivazioneAI: aiResult.motivazioneAI,
@@ -569,6 +663,14 @@ function createLobbyManager(io) {
         lobby.match.roundIndex += 1;
         setTimeout(() => startRound(lobby), TIMERS.nextRoundDelayMs);
       }
+    } else if (lobby.trial && lobby.activePhase === 'imprevisto'
+      && lobby.trial.imprevisto && lobby.trial.imprevisto.cronistaId === socket.id
+      && !lobby.trial.imprevisto.testo) {
+      // il cronista è sparito: la notizia non viene pubblicata, si vota comunque
+      clearActiveTimer(lobby);
+      const trial = lobby.trial;
+      trial.imprevisto = null;
+      startVotingPhase(lobby, trial);
     } else if (lobby.trial && lobby.activePhase === 'voto') {
       if (lobby.trial.votes.size >= jurySize(lobby)) finalizeVoting(lobby);
     } else if (lobby.state === 'rematch_vote' && lobby.rematchVotes && lobby.rematchVotes.size >= lobby.players.size) {
@@ -603,6 +705,7 @@ function createLobbyManager(io) {
     socket.on(EVENTS.LOBBY_PAUSE_TOGGLE, safe(socket, EVENTS.LOBBY_PAUSE_TOGGLE, () => handlePauseToggle(socket)));
     socket.on(EVENTS.ACCUSA_SUBMIT, safe(socket, EVENTS.ACCUSA_SUBMIT, (payload) => handleAccusaSubmit(socket, payload)));
     socket.on(EVENTS.DIFESA_SUBMIT, safe(socket, EVENTS.DIFESA_SUBMIT, (payload) => handleDifesaSubmit(socket, payload)));
+    socket.on(EVENTS.IMPREVISTO_GIORNALISTA_SUBMIT, safe(socket, EVENTS.IMPREVISTO_GIORNALISTA_SUBMIT, (payload) => handleGiornalistaSubmit(socket, payload)));
     socket.on(EVENTS.VOTO_CAST, safe(socket, EVENTS.VOTO_CAST, (payload) => handleVotoCast(socket, payload)));
     socket.on(EVENTS.REMATCH_CAST, safe(socket, EVENTS.REMATCH_CAST, (payload) => handleRematchCast(socket, payload)));
     socket.on('disconnect', safe(socket, 'disconnect', () => handleDisconnect(socket)));
