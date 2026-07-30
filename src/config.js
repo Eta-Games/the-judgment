@@ -17,6 +17,7 @@ const EVENTS = {
   DIFESA_SUBMIT: 'difesa:submit',
   VOTO_CAST: 'voto:cast',
   IMPREVISTO_GIORNALISTA_SUBMIT: 'imprevisto:giornalista_submit',
+  REMATCH_CAST: 'rematch:cast',
 
   // server -> client
   LOBBY_JOINED: 'lobby:joined',
@@ -38,6 +39,7 @@ const EVENTS = {
   TRIAL_AI_JUDGING: 'trial:ai_judging',
   TRIAL_VERDICT: 'trial:verdict',
   MATCH_ENDED: 'match:ended',
+  REMATCH_PHASE: 'match:rematch_phase',
   LOBBY_RETURN: 'lobby:return',
   ERROR: 'error',
 };
@@ -51,6 +53,7 @@ const TIMER_SETTINGS = {
   votoSeconds: { def: 30, min: 10, max: 120 },         // tempo per votare
   verdictSeconds: { def: 8, min: 3, max: 10 },         // quanto resta visibile il verdetto prima del round successivo
   matchEndSeconds: { def: 10, min: 5, max: 20 },       // quanto resta visibile la classifica prima della prossima partita
+  rivinctaSeconds: { def: 15, min: 5, max: 60 },       // tempo per votare la rivincita a fine partita
 };
 
 const TIMERS = {

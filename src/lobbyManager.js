@@ -79,7 +79,7 @@ function createLobbyManager(io) {
       pubblica: !!pubblica,
       hostId: null,
       players: new Map(), // socketId -> {id, nome}
-      state: 'lobby', // 'lobby' | 'countdown' | 'match' | 'match_end'
+      state: 'lobby', // 'lobby' | 'countdown' | 'match' | 'match_end' | 'rematch_vote'
       settings: defaultSettings(),
       activeTimer: null,      // riferimento generico al timer pausabile in corso (per il toggle pausa)
       activePhase: null,      // 'countdown' | 'accusa' | 'difesa' | 'voto' | 'verdetto' | 'match_end'
@@ -450,7 +450,7 @@ function createLobbyManager(io) {
     lobby.match = null;
     lobby.trial = null;
 
-    const timer = createPausableTimer(lobby.settings.matchEndSeconds * 1000, () => continueAfterMatch(lobby));
+    const timer = createPausableTimer(lobby.settings.matchEndSeconds * 1000, () => startRematchVote(lobby));
     setActiveTimer(lobby, 'match_end', timer);
 
     io.to(lobby.code).emit(EVENTS.MATCH_ENDED, {
@@ -460,13 +460,51 @@ function createLobbyManager(io) {
     });
   }
 
-  // Al termine di ogni partita si riparte sempre in automatico, all'infinito,
-  // finché restano abbastanza giocatori. Se ne restano troppo pochi si torna
-  // in pre-lobby ad aspettarne altri; se restano zero la lobby viene già
-  // eliminata da handleDisconnect, non serve nessuna chiusura esplicita qui.
-  function continueAfterMatch(lobby) {
+  // Quando il timer della classifica arriva a zero, si apre SEMPRE una
+  // breve finestra di voto per la rivincita: il timer non scade mai "nel
+  // vuoto" senza che succeda niente. Chi non vota entro lo scadere del
+  // tempo (o se nessuno vota affatto) si considera favorevole a
+  // continuare, così il loop prosegue automaticamente in un tavolo
+  // affiatato senza costringere nessuno a votare ogni volta.
+  function startRematchVote(lobby) {
     clearActiveTimer(lobby);
-    if (lobby.players.size >= LIMITS.minPlayersFloor) {
+    lobby.state = 'rematch_vote';
+    lobby.rematchVotes = new Map();
+
+    const timer = createPausableTimer(lobby.settings.rivinctaSeconds * 1000, () => finalizeRematch(lobby));
+    setActiveTimer(lobby, 'rivincita', timer);
+
+    io.to(lobby.code).emit(EVENTS.REMATCH_PHASE, { endsAt: timer.endsAt() });
+  }
+
+  function handleRematchCast(socket, payload = {}) {
+    const lobby = currentLobby(socket);
+    if (!lobby || lobby.state !== 'rematch_vote') return sendError(socket, 'Non c\'è nessun voto per la rivincita in corso.');
+
+    const vuole = payload.vuole === 'no' ? 'no' : 'si';
+    lobby.rematchVotes.set(socket.id, vuole);
+
+    if (lobby.rematchVotes.size >= lobby.players.size) finalizeRematch(lobby);
+  }
+
+  // Esito del voto rivincita: se restano troppo pochi giocatori, o se la
+  // maggioranza di chi ha votato preferisce fermarsi, si torna in
+  // pre-lobby ad aspettare altri partecipanti (mai la lobby resta bloccata
+  // senza transizione). Altrimenti riparte subito una nuova partita, e il
+  // loop "classifica -> voto rivincita -> nuova partita" continua
+  // all'infinito finché il tavolo lo desidera.
+  function finalizeRematch(lobby) {
+    clearActiveTimer(lobby);
+
+    const votes = [...lobby.rematchVotes.values()];
+    lobby.rematchVotes = null;
+    const contrari = votes.filter((v) => v === 'no').length;
+    const favorevoli = votes.filter((v) => v === 'si').length;
+
+    const abbastanzaGiocatori = lobby.players.size >= LIMITS.minPlayersFloor;
+    const siContinua = abbastanzaGiocatori && contrari <= favorevoli;
+
+    if (siContinua) {
       startMatch(lobby);
     } else {
       lobby.state = 'lobby';
@@ -512,6 +550,8 @@ function createLobbyManager(io) {
       }
     } else if (lobby.trial && lobby.activePhase === 'voto') {
       if (lobby.trial.votes.size >= jurySize(lobby)) finalizeVoting(lobby);
+    } else if (lobby.state === 'rematch_vote' && lobby.rematchVotes && lobby.rematchVotes.size >= lobby.players.size) {
+      finalizeRematch(lobby);
     }
 
     cancelCountdownIfNeeded(lobby);
@@ -543,6 +583,7 @@ function createLobbyManager(io) {
     socket.on(EVENTS.ACCUSA_SUBMIT, safe(socket, EVENTS.ACCUSA_SUBMIT, (payload) => handleAccusaSubmit(socket, payload)));
     socket.on(EVENTS.DIFESA_SUBMIT, safe(socket, EVENTS.DIFESA_SUBMIT, (payload) => handleDifesaSubmit(socket, payload)));
     socket.on(EVENTS.VOTO_CAST, safe(socket, EVENTS.VOTO_CAST, (payload) => handleVotoCast(socket, payload)));
+    socket.on(EVENTS.REMATCH_CAST, safe(socket, EVENTS.REMATCH_CAST, (payload) => handleRematchCast(socket, payload)));
     socket.on('disconnect', safe(socket, 'disconnect', () => handleDisconnect(socket)));
   }
 

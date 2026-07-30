@@ -1,5 +1,5 @@
 // Test end-to-end del game loop: pre-lobby -> countdown -> round a
-// rotazione -> verdetto -> fine partita -> riavvio automatico (senza voto).
+// rotazione -> verdetto -> fine partita -> voto rivincita -> nuova partita.
 // Uso: npm test
 
 process.env.PORT = process.env.TEST_PORT || '3999';
@@ -38,6 +38,7 @@ setTimeout(() => {
     a.emit(EVENTS.LOBBY_SETTINGS_UPDATE, {
       minPlayers: 2, countdownSeconds: 1, accusaTurnoSeconds: 15,
       difesaSeconds: 15, votoSeconds: 10, verdictSeconds: 3, matchEndSeconds: 3,
+      rivinctaSeconds: 5,
     });
     b.on('connect', () => b.emit(EVENTS.LOBBY_JOIN, { nickname: 'Luigi', code: d.code }));
     b.connect();
@@ -47,7 +48,13 @@ setTimeout(() => {
 
   a.on(EVENTS.MATCH_STARTED, (d) => {
     if (!seen.matchStarted) { seen.matchStarted = true; log('prima partita avviata, round totali:', d.totalRounds); }
-    else if (d.matchNumber === 2) { seen.secondMatchStarted = true; log('SECONDA partita avviata in automatico, senza voto!'); }
+    else if (d.matchNumber === 2) { seen.secondMatchStarted = true; log('SECONDA partita avviata dopo il voto rivincita!'); }
+  });
+
+  a.on(EVENTS.REMATCH_PHASE, () => {
+    log('fase di voto rivincita aperta, voto sì per entrambi');
+    a.emit(EVENTS.REMATCH_CAST, { vuole: 'si' });
+    b.emit(EVENTS.REMATCH_CAST, { vuole: 'si' });
   });
 
   function bindTurn(sock) {
