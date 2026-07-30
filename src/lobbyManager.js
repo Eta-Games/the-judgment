@@ -470,7 +470,11 @@ function createLobbyManager(io) {
       startMatch(lobby);
     } else {
       lobby.state = 'lobby';
-      broadcastSettings(lobby);
+      io.to(lobby.code).emit(EVENTS.LOBBY_RETURN, {
+        code: lobby.code,
+        players: playersArray(lobby),
+        settings: { ...lobby.settings, hostId: lobby.hostId },
+      });
     }
   }
 
