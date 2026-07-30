@@ -331,9 +331,16 @@ function createLobbyManager(io) {
 
     io.to(lobby.code).emit(EVENTS.TRIAL_AI_JUDGING, {});
 
+    // I voti della giuria sono solo un orientamento: vengono passati al giudice,
+    // che emette la sentenza definitiva.
+    const votiGiuria = [...trial.votes.entries()].map(([socketId, decisione]) => ({
+      giocatore: lobby.players.get(socketId)?.nome || '???',
+      decisione,
+    }));
+
     let aiResult;
     try {
-      aiResult = await groqJudge.judge({ accusa: trial.accusa, difesa: trial.difesa });
+      aiResult = await groqJudge.judge({ accusa: trial.accusa, difesa: trial.difesa, votiGiuria });
     } catch (err) {
       console.error('Errore imprevisto nel giudice AI:', err);
       aiResult = { votoAI: 'assolvi', motivazioneAI: 'Errore interno del giudice AI: beneficio del dubbio concesso.' };
@@ -352,9 +359,13 @@ function createLobbyManager(io) {
       decisione,
     }));
 
-    const condanne = allVotes.filter((v) => v.decisione === 'condanna').length + (aiResult.votoAI === 'condanna' ? 1 : 0);
-    const assoluzioni = allVotes.filter((v) => v.decisione === 'assolvi').length + (aiResult.votoAI === 'assolvi' ? 1 : 0);
-    const esitoFinale = condanne > assoluzioni ? 'colpevole' : 'assolto';
+    // Il giudice ha l'ultima parola: la sua sentenza E' l'esito finale,
+    // anche contro la maggioranza della giuria.
+    const condanne = allVotes.filter((v) => v.decisione === 'condanna').length;
+    const assoluzioni = allVotes.filter((v) => v.decisione === 'assolvi').length;
+    const orientamentoGiuria = condanne > assoluzioni ? 'colpevole' : assoluzioni > condanne ? 'assolto' : 'parita';
+    const esitoFinale = aiResult.votoAI === 'condanna' ? 'colpevole' : 'assolto';
+    const ribaltamento = orientamentoGiuria !== 'parita' && orientamentoGiuria !== esitoFinale;
 
     if (lobby.match) {
       lobby.match.roundIndex += 1;
@@ -377,6 +388,8 @@ function createLobbyManager(io) {
           votoAI: aiResult.votoAI,
           motivazioneAI: aiResult.motivazioneAI,
           esitoFinale,
+          orientamentoGiuria,
+          ribaltamento,
           endsAt: verdictTimer.endsAt(),
         });
       }
