@@ -1,0 +1,548 @@
+// Gestore centrale dello stato di gioco. Il server è l'autorità sulle regole:
+//
+//   pre-lobby (in attesa) -> countdown -> partita (round a rotazione,
+//   uno per giocatore, ognuno accusato una volta) -> fine partita con
+//   classifica -> voto rivincita -> nuova partita (classifica mantenuta)
+//   oppure chiusura della lobby per inattività.
+//
+// L'host può regolare i timer di gioco (countdown, accusa, difesa, voto,
+// rivincita) e mettere in pausa il timer attivo in qualsiasi momento.
+// Il client resta "dumb": si limita a mostrare quello che il server manda.
+
+const { EVENTS, TIMERS, TIMER_SETTINGS, LIMITS } = require('./config');
+const { generateCode, sanitizeText, sanitizeNickname, createRateLimiter, pickRandom, createPausableTimer } = require('./utils');
+const groqJudge = require('./groqJudge');
+
+const allowSubmit = createRateLimiter(LIMITS.submitCooldownMs);
+
+function shuffle(array) {
+  const arr = array.slice();
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function defaultSettings() {
+  const s = { minPlayers: LIMITS.minPlayersDefault };
+  for (const [key, cfg] of Object.entries(TIMER_SETTINGS)) s[key] = cfg.def;
+  return s;
+}
+
+function clampSetting(key, value, fallback) {
+  const cfg = TIMER_SETTINGS[key];
+  const n = parseInt(value, 10);
+  if (!cfg || Number.isNaN(n)) return fallback;
+  return Math.max(cfg.min, Math.min(cfg.max, n));
+}
+
+function createLobbyManager(io) {
+  /** @type {Map<string, Lobby>} */
+  const lobbies = new Map();
+
+  // ---------------------------------------------------------------------
+  // Helper di stato/broadcast
+  // ---------------------------------------------------------------------
+
+  function publicLobbiesSnapshot() {
+    return [...lobbies.values()]
+      .filter((l) => l.pubblica && l.state === 'lobby')
+      .map((l) => ({
+        code: l.code,
+        host: l.players.get(l.hostId)?.nome || '???',
+        playerCount: l.players.size,
+        minPlayers: l.settings.minPlayers,
+      }));
+  }
+
+  function playersArray(lobby) {
+    return [...lobby.players.values()].map((p) => ({ id: p.id, nome: p.nome }));
+  }
+
+  function broadcastPlayers(lobby) {
+    io.to(lobby.code).emit(EVENTS.LOBBY_PLAYERS, playersArray(lobby));
+  }
+
+  function broadcastSettings(lobby) {
+    io.to(lobby.code).emit(EVENTS.LOBBY_SETTINGS, { ...lobby.settings, hostId: lobby.hostId });
+  }
+
+  function sendError(socket, message) {
+    socket.emit(EVENTS.ERROR, { message });
+  }
+
+  function newLobby(pubblica) {
+    const code = generateCode(lobbies);
+    const lobby = {
+      code,
+      pubblica: !!pubblica,
+      hostId: null,
+      players: new Map(), // socketId -> {id, nome}
+      state: 'lobby', // 'lobby' | 'countdown' | 'match' | 'match_end'
+      settings: defaultSettings(),
+      activeTimer: null,      // riferimento generico al timer pausabile in corso (per il toggle pausa)
+      activePhase: null,      // 'countdown' | 'accusa' | 'difesa' | 'voto' | 'verdetto' | 'match_end'
+      scoreboard: new Map(), // nome -> { nome, matches: ['assolto'|'colpevole', ...] }
+      matchNumber: 0,
+      match: null, // { order: [socketId,...], roundIndex }
+      trial: null,
+    };
+    lobbies.set(code, lobby);
+    return lobby;
+  }
+
+  function joinSocketToLobby(socket, lobby, nickname, isHost) {
+    socket.join(lobby.code);
+    socket.data.lobbyCode = lobby.code;
+    socket.data.nickname = nickname;
+    lobby.players.set(socket.id, { id: socket.id, nome: nickname });
+    if (isHost) lobby.hostId = socket.id;
+
+    socket.emit(EVENTS.LOBBY_JOINED, { code: lobby.code, players: playersArray(lobby) });
+    broadcastPlayers(lobby);
+    broadcastSettings(lobby);
+    maybeStartCountdown(lobby);
+  }
+
+  function currentLobby(socket) {
+    const code = socket.data.lobbyCode;
+    return code ? lobbies.get(code) : null;
+  }
+
+  function setActiveTimer(lobby, phase, timer) {
+    lobby.activePhase = phase;
+    lobby.activeTimer = timer;
+  }
+
+  function clearActiveTimer(lobby) {
+    if (lobby.activeTimer) lobby.activeTimer.cancel();
+    lobby.activeTimer = null;
+    lobby.activePhase = null;
+  }
+
+  // ---------------------------------------------------------------------
+  // Pre-lobby: creazione, join, impostazioni, countdown automatico
+  // ---------------------------------------------------------------------
+
+  function handleCreate(socket, payload = {}) {
+    const nickname = sanitizeNickname(payload.nickname);
+    if (!nickname) return sendError(socket, 'Nome non valido.');
+    if (socket.data.lobbyCode) return sendError(socket, 'Sei già in un tribunale.');
+
+    const lobby = newLobby(!!payload.pubblica);
+    joinSocketToLobby(socket, lobby, nickname, true);
+  }
+
+  function handleJoin(socket, payload = {}) {
+    const nickname = sanitizeNickname(payload.nickname);
+    const code = typeof payload.code === 'string' ? payload.code.trim().toUpperCase() : '';
+    if (!nickname) return sendError(socket, 'Nome non valido.');
+    if (socket.data.lobbyCode) return sendError(socket, 'Sei già in un tribunale.');
+
+    const lobby = lobbies.get(code);
+    if (!lobby) return sendError(socket, 'Codice tribunale non trovato.');
+    if (lobby.state !== 'lobby' && lobby.state !== 'countdown') {
+      return sendError(socket, 'Il processo è già in corso: non puoi entrare a metà partita.');
+    }
+    if (lobby.players.size >= LIMITS.maxPlayersPerLobby) {
+      return sendError(socket, 'Questo tribunale ha già raggiunto il numero massimo di giocatori.');
+    }
+
+    joinSocketToLobby(socket, lobby, nickname, false);
+  }
+
+  function handleListPublic(socket) {
+    socket.emit(EVENTS.LOBBY_LIST_RESULT, { lobbies: publicLobbiesSnapshot() });
+  }
+
+  function handleSettingsUpdate(socket, payload = {}) {
+    const lobby = currentLobby(socket);
+    if (!lobby) return sendError(socket, 'Non sei in nessun tribunale.');
+    if (lobby.hostId !== socket.id) return sendError(socket, 'Solo l\'host può cambiare le impostazioni.');
+
+    const canEditDuringMatch = lobby.state === 'match' && lobby.activeTimer && lobby.activeTimer.isPaused();
+    if (lobby.state !== 'lobby' && lobby.state !== 'countdown' && !canEditDuringMatch) {
+      return sendError(socket, 'Metti in pausa (⏸) prima di cambiare le impostazioni a partita in corso.');
+    }
+
+    if (payload.minPlayers !== undefined) {
+      lobby.settings.minPlayers = Math.max(
+        LIMITS.minPlayersFloor,
+        Math.min(LIMITS.maxPlayersPerLobby, parseInt(payload.minPlayers, 10) || lobby.settings.minPlayers)
+      );
+    }
+    for (const key of Object.keys(TIMER_SETTINGS)) {
+      if (payload[key] !== undefined) {
+        lobby.settings[key] = clampSetting(key, payload[key], lobby.settings[key]);
+      }
+    }
+
+    broadcastSettings(lobby);
+    maybeStartCountdown(lobby); // ricontrolla: magari la nuova soglia è già raggiunta
+  }
+
+  function maybeStartCountdown(lobby) {
+    if (lobby.state !== 'lobby') return;
+    if (lobby.players.size < lobby.settings.minPlayers) return;
+
+    lobby.state = 'countdown';
+    const timer = createPausableTimer(lobby.settings.countdownSeconds * 1000, () => startMatch(lobby));
+    setActiveTimer(lobby, 'countdown', timer);
+    io.to(lobby.code).emit(EVENTS.LOBBY_COUNTDOWN_START, { endsAt: timer.endsAt() });
+  }
+
+  function cancelCountdownIfNeeded(lobby) {
+    if (lobby.state !== 'countdown') return;
+    if (lobby.players.size >= lobby.settings.minPlayers) return;
+    clearActiveTimer(lobby);
+    lobby.state = 'lobby';
+    io.to(lobby.code).emit(EVENTS.LOBBY_COUNTDOWN_CANCEL, {});
+  }
+
+  function handleStartNow(socket) {
+    const lobby = currentLobby(socket);
+    if (!lobby) return sendError(socket, 'Non sei in nessun tribunale.');
+    if (lobby.hostId !== socket.id) return sendError(socket, 'Solo l\'host può avviare subito.');
+    if (lobby.state !== 'lobby' && lobby.state !== 'countdown') return;
+    if (lobby.players.size < LIMITS.minPlayersFloor) {
+      return sendError(socket, `Servono almeno ${LIMITS.minPlayersFloor} giocatori per iniziare.`);
+    }
+    clearActiveTimer(lobby);
+    startMatch(lobby);
+  }
+
+  function handlePauseToggle(socket) {
+    const lobby = currentLobby(socket);
+    if (!lobby) return sendError(socket, 'Non sei in nessun tribunale.');
+    if (lobby.hostId !== socket.id) return sendError(socket, 'Solo l\'host può mettere in pausa.');
+    if (!lobby.activeTimer) return sendError(socket, 'Nessun timer attivo da mettere in pausa.');
+
+    const timer = lobby.activeTimer;
+    if (timer.isPaused()) {
+      timer.resume();
+      io.to(lobby.code).emit(EVENTS.LOBBY_PAUSE_STATE, { paused: false, phase: lobby.activePhase, endsAt: timer.endsAt() });
+    } else {
+      timer.pause();
+      io.to(lobby.code).emit(EVENTS.LOBBY_PAUSE_STATE, { paused: true, phase: lobby.activePhase, remainingMs: timer.remainingMs() });
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Partita: sequenza di round a rotazione, uno per giocatore
+  // ---------------------------------------------------------------------
+
+  function startMatch(lobby) {
+    clearActiveTimer(lobby);
+    lobby.state = 'match';
+    lobby.matchNumber += 1;
+    lobby.match = { order: shuffle([...lobby.players.keys()]), roundIndex: 0 };
+
+    io.to(lobby.code).emit(EVENTS.MATCH_STARTED, {
+      totalRounds: lobby.match.order.length,
+      matchNumber: lobby.matchNumber,
+    });
+
+    startRound(lobby);
+  }
+
+  function startRound(lobby) {
+    const match = lobby.match;
+    if (!match) return;
+
+    if (match.roundIndex >= match.order.length) {
+      endMatch(lobby);
+      return;
+    }
+
+    const imputatoId = match.order[match.roundIndex];
+    const imputato = lobby.players.get(imputatoId);
+    if (!imputato) {
+      // il giocatore si è disconnesso prima del suo turno: salta il round
+      match.roundIndex += 1;
+      return startRound(lobby);
+    }
+
+    const candidates = [...lobby.players.keys()].filter((id) => id !== imputatoId);
+    if (candidates.length === 0) {
+      match.roundIndex += 1;
+      return startRound(lobby);
+    }
+    const accusatoreId = pickRandom(candidates);
+
+    lobby.trial = { imputatoId, accusatoreId, accusa: null, difesa: null, votes: new Map() };
+
+    const roundNumber = match.roundIndex + 1;
+    const totalRounds = match.order.length;
+
+    const timer = createPausableTimer(lobby.settings.accusaTurnoSeconds * 1000, () => {
+      submitAccusa(lobby, "(nessuna accusa presentata in tempo: il tribunale procede comunque)");
+    });
+    setActiveTimer(lobby, 'accusa', timer);
+
+    io.to(lobby.code).emit(EVENTS.ROUND_WAITING, { roundNumber, totalRounds });
+    io.to(accusatoreId).emit(EVENTS.ROUND_YOUR_TURN, { imputato: imputato.nome, roundNumber, totalRounds, endsAt: timer.endsAt() });
+  }
+
+  function submitAccusa(lobby, text) {
+    const trial = lobby.trial;
+    if (!trial || lobby.activePhase !== 'accusa') return;
+    clearActiveTimer(lobby);
+    trial.accusa = text;
+
+    const imputato = lobby.players.get(trial.imputatoId);
+    const timer = createPausableTimer(lobby.settings.difesaSeconds * 1000, () => {
+      submitDifesa(lobby, trial.imputatoId, "(l'imputato non ha presentato una difesa in tempo)");
+    });
+    setActiveTimer(lobby, 'difesa', timer);
+
+    io.to(lobby.code).emit(EVENTS.TRIAL_STARTED, {
+      imputato: imputato ? imputato.nome : '???',
+      accusa: text,
+      endsAt: timer.endsAt(),
+      // niente "accusatore": l'accusa resta anonima per tutti
+    });
+  }
+
+  function submitDifesa(lobby, submitterId, text) {
+    const trial = lobby.trial;
+    if (!trial || lobby.activePhase !== 'difesa') return;
+    clearActiveTimer(lobby);
+    trial.difesa = text;
+
+    io.to(lobby.code).emit(EVENTS.TRIAL_DEFENSE_SUBMITTED, { difesa: text });
+
+    setTimeout(() => {
+      if (!lobby.trial || lobby.trial !== trial) return;
+      const timer = createPausableTimer(lobby.settings.votoSeconds * 1000, () => finalizeVoting(lobby));
+      setActiveTimer(lobby, 'voto', timer);
+      io.to(lobby.code).emit(EVENTS.TRIAL_VOTING_PHASE, { endsAt: timer.endsAt() });
+    }, TIMERS.postDifesaDelayMs);
+  }
+
+  function jurySize(lobby) {
+    return [...lobby.players.keys()].filter((id) => id !== lobby.trial.imputatoId).length;
+  }
+
+  async function finalizeVoting(lobby) {
+    const trial = lobby.trial;
+    if (!trial || lobby.activePhase !== 'voto') return;
+    clearActiveTimer(lobby);
+
+    io.to(lobby.code).emit(EVENTS.TRIAL_AI_JUDGING, {});
+
+    let aiResult;
+    try {
+      aiResult = await groqJudge.judge({ accusa: trial.accusa, difesa: trial.difesa });
+    } catch (err) {
+      console.error('Errore imprevisto nel giudice AI:', err);
+      aiResult = { votoAI: 'assolvi', motivazioneAI: 'Errore interno del giudice AI: beneficio del dubbio concesso.' };
+    }
+
+    setTimeout(() => revealVerdict(lobby, aiResult), TIMERS.aiJudgingDelayMs);
+  }
+
+  function revealVerdict(lobby, aiResult) {
+    const trial = lobby.trial;
+    if (!trial) return;
+
+    const allVotes = [...trial.votes.entries()].map(([socketId, decisione]) => ({
+      socketId,
+      giocatore: lobby.players.get(socketId)?.nome || '???',
+      decisione,
+    }));
+
+    const condanne = allVotes.filter((v) => v.decisione === 'condanna').length + (aiResult.votoAI === 'condanna' ? 1 : 0);
+    const assoluzioni = allVotes.filter((v) => v.decisione === 'assolvi').length + (aiResult.votoAI === 'assolvi' ? 1 : 0);
+    const esitoFinale = condanne > assoluzioni ? 'colpevole' : 'assolto';
+
+    if (lobby.match) {
+      lobby.match.roundIndex += 1;
+      const durationMs = lobby.settings.verdictSeconds * 1000;
+      const verdictTimer = createPausableTimer(durationMs, () => {
+        lobby.trial = null;
+        startRound(lobby);
+      });
+      setActiveTimer(lobby, 'verdetto', verdictTimer);
+
+      for (const [socketId] of lobby.players) {
+        const votiGiuriaPerDestinatario = allVotes
+          .filter((v) => v.socketId !== socketId)
+          .map(({ giocatore, decisione }) => ({ giocatore, decisione }));
+
+        io.to(socketId).emit(EVENTS.TRIAL_VERDICT, {
+          accusa: trial.accusa,
+          difesa: trial.difesa,
+          votiGiuria: votiGiuriaPerDestinatario,
+          votoAI: aiResult.votoAI,
+          motivazioneAI: aiResult.motivazioneAI,
+          esitoFinale,
+          endsAt: verdictTimer.endsAt(),
+        });
+      }
+    }
+
+    // registra il risultato in classifica (per nome, sopravvive alle riconnessioni)
+    const imputato = lobby.players.get(trial.imputatoId);
+    if (imputato) {
+      recordScore(lobby, imputato.nome, esitoFinale);
+    }
+  }
+
+  function handleVotoCast(socket, payload = {}) {
+    const lobby = currentLobby(socket);
+    if (!lobby || !lobby.trial) return sendError(socket, 'Nessun processo in corso.');
+    const trial = lobby.trial;
+    if (lobby.activePhase !== 'voto') return sendError(socket, 'Non è il momento di votare.');
+    if (trial.imputatoId === socket.id) return sendError(socket, 'L\'imputato non può votare su se stesso.');
+    if (trial.votes.has(socket.id)) return;
+
+    const decisione = payload.decisione === 'assolvi' ? 'assolvi' : payload.decisione === 'condanna' ? 'condanna' : null;
+    if (!decisione) return sendError(socket, 'Voto non valido.');
+
+    trial.votes.set(socket.id, decisione);
+    if (trial.votes.size >= jurySize(lobby)) finalizeVoting(lobby);
+  }
+
+  function handleAccusaSubmit(socket, payload = {}) {
+    const lobby = currentLobby(socket);
+    if (!lobby || !lobby.trial) return sendError(socket, 'Non è il momento di depositare un\'accusa.');
+    if (lobby.activePhase !== 'accusa') return sendError(socket, 'L\'accusa di questo round è già stata depositata.');
+    if (lobby.trial.accusatoreId !== socket.id) return sendError(socket, 'Non è il tuo turno di accusare.');
+    if (!allowSubmit(socket.id, 'accusa')) return sendError(socket, 'Aspetta qualche secondo prima di reinviare.');
+
+    const text = sanitizeText(payload.text, LIMITS.accusaMaxLen);
+    if (!text) return sendError(socket, 'Scrivi un\'accusa prima di inviarla.');
+
+    submitAccusa(lobby, text);
+  }
+
+  function handleDifesaSubmit(socket, payload = {}) {
+    const lobby = currentLobby(socket);
+    if (!lobby || !lobby.trial) return sendError(socket, 'Nessun processo in corso.');
+    if (lobby.trial.imputatoId !== socket.id) return sendError(socket, 'Solo l\'imputato può presentare la difesa.');
+    if (lobby.activePhase !== 'difesa') return sendError(socket, 'Fase della difesa già conclusa.');
+    if (!allowSubmit(socket.id, 'difesa')) return;
+
+    const text = sanitizeText(payload.text, LIMITS.difesaMaxLen) || "(l'imputato non ha presentato una difesa)";
+    submitDifesa(lobby, socket.id, text);
+  }
+
+  // ---------------------------------------------------------------------
+  // Classifica, fine partita, rivincita
+  // ---------------------------------------------------------------------
+
+  function recordScore(lobby, nome, esito) {
+    if (!lobby.scoreboard.has(nome)) {
+      lobby.scoreboard.set(nome, { nome, matches: [] });
+    }
+    const entry = lobby.scoreboard.get(nome);
+    while (entry.matches.length < lobby.matchNumber - 1) entry.matches.push(null);
+    entry.matches[lobby.matchNumber - 1] = esito;
+  }
+
+  function scoreboardSnapshot(lobby) {
+    return [...lobby.scoreboard.values()].map((e) => ({ nome: e.nome, matches: e.matches.slice() }));
+  }
+
+  function endMatch(lobby) {
+    lobby.state = 'match_end';
+    lobby.match = null;
+    lobby.trial = null;
+
+    const timer = createPausableTimer(lobby.settings.matchEndSeconds * 1000, () => continueAfterMatch(lobby));
+    setActiveTimer(lobby, 'match_end', timer);
+
+    io.to(lobby.code).emit(EVENTS.MATCH_ENDED, {
+      matchNumber: lobby.matchNumber,
+      scoreboard: scoreboardSnapshot(lobby),
+      endsAt: timer.endsAt(),
+    });
+  }
+
+  // Al termine di ogni partita si riparte sempre in automatico, all'infinito,
+  // finché restano abbastanza giocatori. Se ne restano troppo pochi si torna
+  // in pre-lobby ad aspettarne altri; se restano zero la lobby viene già
+  // eliminata da handleDisconnect, non serve nessuna chiusura esplicita qui.
+  function continueAfterMatch(lobby) {
+    clearActiveTimer(lobby);
+    if (lobby.players.size >= LIMITS.minPlayersFloor) {
+      startMatch(lobby);
+    } else {
+      lobby.state = 'lobby';
+      broadcastSettings(lobby);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Disconnessioni
+  // ---------------------------------------------------------------------
+
+  function handleDisconnect(socket) {
+    const lobby = currentLobby(socket);
+    if (!lobby) return;
+
+    lobby.players.delete(socket.id);
+    socket.leave(lobby.code);
+
+    if (lobby.players.size === 0) {
+      clearActiveTimer(lobby);
+      lobbies.delete(lobby.code);
+      return;
+    }
+
+    if (lobby.hostId === socket.id) {
+      lobby.hostId = lobby.players.keys().next().value;
+      broadcastSettings(lobby);
+    }
+
+    if (lobby.trial && (lobby.trial.imputatoId === socket.id || lobby.trial.accusatoreId === socket.id)) {
+      clearActiveTimer(lobby);
+      lobby.trial = null;
+      io.to(lobby.code).emit(EVENTS.ERROR, {
+        message: 'Il round è stato interrotto perché un partecipante chiave si è disconnesso: si passa al prossimo.',
+      });
+      if (lobby.match) {
+        lobby.match.roundIndex += 1;
+        setTimeout(() => startRound(lobby), TIMERS.nextRoundDelayMs);
+      }
+    } else if (lobby.trial && lobby.activePhase === 'voto') {
+      if (lobby.trial.votes.size >= jurySize(lobby)) finalizeVoting(lobby);
+    }
+
+    cancelCountdownIfNeeded(lobby);
+    broadcastPlayers(lobby);
+  }
+
+  // Avvolge ogni handler in un try/catch: se qualcosa va storto (input
+  // inatteso, stato incoerente, bug non previsto) l'errore resta isolato
+  // a quella singola azione invece di far cadere l'intero processo Node
+  // (che disconnetterebbe TUTTI i giocatori di TUTTE le lobby).
+  function safe(socket, label, fn) {
+    return (...args) => {
+      try {
+        fn(...args);
+      } catch (err) {
+        console.error(`[The Judgement] Errore gestendo '${label}':`, err);
+        sendError(socket, 'Si è verificato un problema imprevisto. Riprova.');
+      }
+    };
+  }
+
+  function attach(socket) {
+    socket.on(EVENTS.LOBBY_CREATE, safe(socket, EVENTS.LOBBY_CREATE, (payload) => handleCreate(socket, payload)));
+    socket.on(EVENTS.LOBBY_JOIN, safe(socket, EVENTS.LOBBY_JOIN, (payload) => handleJoin(socket, payload)));
+    socket.on(EVENTS.LOBBY_LIST_PUBLIC, safe(socket, EVENTS.LOBBY_LIST_PUBLIC, () => handleListPublic(socket)));
+    socket.on(EVENTS.LOBBY_SETTINGS_UPDATE, safe(socket, EVENTS.LOBBY_SETTINGS_UPDATE, (payload) => handleSettingsUpdate(socket, payload)));
+    socket.on(EVENTS.LOBBY_START_NOW, safe(socket, EVENTS.LOBBY_START_NOW, () => handleStartNow(socket)));
+    socket.on(EVENTS.LOBBY_PAUSE_TOGGLE, safe(socket, EVENTS.LOBBY_PAUSE_TOGGLE, () => handlePauseToggle(socket)));
+    socket.on(EVENTS.ACCUSA_SUBMIT, safe(socket, EVENTS.ACCUSA_SUBMIT, (payload) => handleAccusaSubmit(socket, payload)));
+    socket.on(EVENTS.DIFESA_SUBMIT, safe(socket, EVENTS.DIFESA_SUBMIT, (payload) => handleDifesaSubmit(socket, payload)));
+    socket.on(EVENTS.VOTO_CAST, safe(socket, EVENTS.VOTO_CAST, (payload) => handleVotoCast(socket, payload)));
+    socket.on('disconnect', safe(socket, 'disconnect', () => handleDisconnect(socket)));
+  }
+
+  return { attach, lobbies };
+}
+
+module.exports = { createLobbyManager };
