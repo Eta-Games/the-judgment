@@ -13,7 +13,7 @@ const { EVENTS, TIMERS, TIMER_SETTINGS, LIMITS } = require('./config');
 const { generateCode, sanitizeText, sanitizeNickname, createRateLimiter, pickRandom, createPausableTimer } = require('./utils');
 const groqJudge = require('./groqJudge');
 const { pickGiornalistaTemplate, composeGiornalistaText } = require('./imprevisti');
-const { generateEvidencePhoto } = require('./imageGen');
+const { attemptGenerateEvidencePhoto } = require('./imageGen');
 
 const allowSubmit = createRateLimiter(LIMITS.submitCooldownMs);
 
@@ -407,9 +407,12 @@ function createLobbyManager(io) {
     if (!lobby.trial || lobby.trial !== trial) return;
 
     const testo = (risultato && risultato.testo) || 'La foto depositata agli atti è troppo sfocata: non si distingue nulla di utile.';
-    const fallback = risultato ? risultato : generateEvidencePhoto(testo);
-    const imageUrl = fallback.imageUrl || null;
-    const censored = !!fallback.censored;
+    // Se il prefetch non è mai partito (caso limite: nessun trial.fotoPrefetch
+    // per qualche motivo) o è totalmente fallito, tenta un'ultima volta,
+    // sempre lasciando decidere a Pollinations se generare o bloccare.
+    const esito = risultato || (await attemptGenerateEvidencePhoto(testo));
+    const imageUrl = esito.imageUrl || null;
+    const censored = !!esito.censored;
     trial.imprevisto = { tipo: 'foto', testo, imageUrl, censored };
     io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_REVEAL, { ...trial.imprevisto });
     setTimeout(() => startVotingPhase(lobby, trial), TIMERS.postImprevistoDelayMs || 1800);

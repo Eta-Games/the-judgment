@@ -3,8 +3,14 @@
 // Usa Pollinations.ai (https://pollinations.ai): API di image-generation
 // completamente gratuita e senza bisogno di API key. Basta costruire un URL
 // GET con il prompt nel path: l'URL stesso è l'immagine, quindi il client
-// (browser) può usarlo direttamente in un tag <img src="...">, senza che il
-// server debba scaricare o salvare nulla.
+// (browser) può usarlo direttamente in un tag <img src="...">.
+//
+// Filosofia sulla sicurezza: qui NON si tenta di indovinare a monte se una
+// descrizione è "a rischio" (niente liste di parole vietate scritte da noi).
+// Si prova SEMPRE a generare l'immagine; è Pollinations stessa, con il
+// parametro safe=true, a decidere se il contenuto va bloccato — in quel caso
+// risponde con un errore invece dell'immagine. Solo se succede questo
+// mostriamo il placeholder "censurato" al giocatore.
 
 const POLLINATIONS_BASE = 'https://image.pollinations.ai/prompt/';
 
@@ -14,33 +20,11 @@ const STYLE_PREFIX =
   'grainy black and white forensic evidence photo, courtroom evidence photograph, ' +
   'low quality flash photo, security camera still, ';
 
-// Parole/temi che, se presenti nella descrizione scritta da Lia, sconsigliano
-// di generare davvero un'immagine (rischio di violare policy dei generatori
-// di immagini: violenza grafica/sangue, armi puntate/uso esplicito, nudità e
-// contenuti sessuali, minori in contesti a rischio, droghe pesanti, atti di
-// autolesionismo). In questi casi si preferisce "secretare" la prova invece
-// di tentare comunque la generazione: è un filtro volutamente prudente e
-// grezzo (parole chiave), non un'analisi semantica.
-const UNSAFE_PATTERNS = [
-  /\bsangu\w*/i, /\bcadaver\w*/i, /\bferit\w* a coltellat\w*/i, /\bsgozz\w*/i,
-  /\btortur\w*/i, /\bmutilaz\w*/i, /\bdecapit\w*/i, /\bstupr\w*/i,
-  /\bnud\w+ integral\w*/i, /\bsesso\b/i, /\bsessual\w*/i, /\bpornograf\w*/i,
-  /\bminorenne\w*/i, /\bbambin\w* nud\w*/i, /\bpedof\w*/i,
-  /\barma da fuoco puntat\w*/i, /\bpistola puntata\w*/i, /\bsparator\w*/i,
-  /\bsuicid\w*/i, /\bautolesion\w*/i, /\bimpicc\w*/i,
-  /\bdroga pesant\w*/i, /\beroina\b/i, /\bsiringa piena\w*/i,
-];
-
-function isUnsafeDescription(description) {
-  const testo = String(description || '');
-  return UNSAFE_PATTERNS.some((pattern) => pattern.test(testo));
-}
-
 /**
  * Costruisce l'URL dell'immagine per la foto-prova a partire dalla
  * descrizione testuale (scritta da Lia). Non fa nessuna chiamata di rete:
- * l'URL generato è di per sé un'immagine valida (Pollinations la genera al
- * volo quando l'URL viene richiesto, es. dal browser del giocatore).
+ * l'URL è di per sé la richiesta di generazione (Pollinations genera al
+ * volo quando l'URL viene effettivamente richiesto).
  *
  * @param {string} description - descrizione della foto (italiano va bene)
  * @param {number} [seed] - seed opzionale per rendere l'immagine riproducibile
@@ -55,7 +39,7 @@ function buildEvidencePhotoUrl(description, seed) {
     width: '640',
     height: '640',
     nologo: 'true',
-    safe: 'true', // filtro NSFW lato Pollinations, come ulteriore livello di sicurezza
+    safe: 'true', // lascia decidere a Pollinations se il contenuto va bloccato
   });
   const usedSeed = Number.isFinite(seed) ? seed : Math.floor(Math.random() * 1_000_000);
   params.set('seed', String(usedSeed));
@@ -64,20 +48,40 @@ function buildEvidencePhotoUrl(description, seed) {
 }
 
 /**
- * Punto d'ingresso principale: data la descrizione scritta da Lia, decide se
- * è sicuro generare davvero un'immagine oppure se è meglio "secretare" la
- * prova. Ritorna sempre { imageUrl, censored }: se censored è true, imageUrl
- * è null e il frontend mostra un placeholder invece della foto.
+ * Prova DAVVERO a generare l'immagine (richiesta HTTP lato server, così
+ * possiamo controllare l'esito prima di mandarla ai giocatori). Tre esiti
+ * possibili:
+ *  - successo: { imageUrl, censored: false, unavailable: false }
+ *  - Pollinations ha bloccato il contenuto per policy (safe=true attivo):
+ *    { imageUrl: null, censored: true, unavailable: false }
+ *  - il servizio non è raggiungibile / troppo lento (problema di rete, non
+ *    di contenuto): { imageUrl: null, censored: false, unavailable: true }
  *
  * @param {string} description
  * @param {number} [seed]
- * @returns {{ imageUrl: string|null, censored: boolean }}
+ * @param {number} [timeoutMs]
  */
-function generateEvidencePhoto(description, seed) {
-  if (isUnsafeDescription(description)) {
-    return { imageUrl: null, censored: true };
+async function attemptGenerateEvidencePhoto(description, seed, timeoutMs = 10000) {
+  const imageUrl = buildEvidencePhotoUrl(description, seed);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(imageUrl, { signal: controller.signal });
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.startsWith('image/')) {
+      return { imageUrl, censored: false, unavailable: false };
+    }
+    // Pollinations ha risposto ma non con un'immagine: con safe=true attivo
+    // è quasi sempre il segnale che il contenuto è stato bloccato per policy.
+    return { imageUrl: null, censored: true, unavailable: false };
+  } catch (err) {
+    // Errore di rete/timeout: il servizio non è raggiungibile ora, non è un
+    // blocco per contenuto. Non lo trattiamo come "censurato".
+    console.error('Pollinations non raggiungibile:', err.message);
+    return { imageUrl: null, censored: false, unavailable: true };
+  } finally {
+    clearTimeout(timer);
   }
-  return { imageUrl: buildEvidencePhotoUrl(description, seed), censored: false };
 }
 
-module.exports = { buildEvidencePhotoUrl, generateEvidencePhoto, isUnsafeDescription };
+module.exports = { buildEvidencePhotoUrl, attemptGenerateEvidencePhoto };

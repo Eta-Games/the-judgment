@@ -1,13 +1,16 @@
 // Giudice AI: usa le API Groq (endpoint compatibile OpenAI /chat/completions)
 // per analizzare accusa + difesa (+ eventuale imprevisto) e produrre un
 // verdetto motivato. Lo stesso modello, con il nome di scena "Lia", genera
-// anche la descrizione della foto-prova dell'imprevisto "La Foto".
+// anche la descrizione della foto-prova dell'imprevisto "La Foto", che viene
+// poi trasformata in un'immagine vera tramite Pollinations.ai (vedi
+// imageGen.js): la generazione viene sempre tentata, ed è Pollinations
+// stessa a bloccarla se il contenuto viola le sue policy.
 // Se la chiave API manca o la chiamata fallisce, ricade su contenuti neutri
 // generati localmente, così il processo può comunque concludersi.
 
 const { SERVER } = require('./config');
 const { pickFotoFallback } = require('./imprevisti');
-const { generateEvidencePhoto } = require('./imageGen');
+const { attemptGenerateEvidencePhoto } = require('./imageGen');
 
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 
@@ -186,16 +189,19 @@ async function judge({ accusa, difesa, votiGiuria, imprevisto }) {
 }
 
 // Descrizione della foto-prova: la scrive SEMPRE Lia (l'AI), mai un giocatore.
-// Oltre al testo, genera anche l'immagine vera e propria (Pollinations.ai,
-// API gratuita senza key) a partire dalla descrizione: il risultato è
-// { testo, imageUrl, censored }. Se il testo tocca temi sensibili (violenza
-// grafica, contenuti sessuali, minori, autolesionismo, ecc.) l'immagine NON
-// viene generata: imageUrl è null e censored è true, e il frontend mostra un
-// placeholder "prova secretata" al posto della foto.
+// Oltre al testo, TENTA SEMPRE di generare l'immagine vera e propria
+// (Pollinations.ai, gratis, senza key). Il risultato è sempre
+// { testo, imageUrl, censored, unavailable }:
+//  - se la generazione va a buon fine: imageUrl valorizzato, censored false
+//  - se Pollinations blocca il contenuto per policy (safe=true): imageUrl
+//    null, censored true -> il frontend mostra il placeholder "secretata"
+//  - se Pollinations non è raggiungibile (rete/timeout, non contenuto):
+//    imageUrl null, unavailable true -> il frontend nasconde la foto senza
+//    dare a intendere che fosse un contenuto vietato
 async function describePhoto({ accusa, difesa }) {
   if (!SERVER.groqApiKey) {
     const testo = pickFotoFallback();
-    return { testo, ...generateEvidencePhoto(testo) };
+    return { testo, ...(await attemptGenerateEvidencePhoto(testo)) };
   }
   try {
     const { content, error } = await callGroq({
@@ -207,15 +213,15 @@ async function describePhoto({ accusa, difesa }) {
     });
     if (error) {
       const testo = pickFotoFallback();
-      return { testo, ...generateEvidencePhoto(testo) };
+      return { testo, ...(await attemptGenerateEvidencePhoto(testo)) };
     }
     const pulito = String(content || '').replace(/```/g, '').replace(/^["'\s]+|["'\s]+$/g, '').trim();
     const testo = pulito ? pulito.slice(0, 600) : pickFotoFallback();
-    return { testo, ...generateEvidencePhoto(testo) };
+    return { testo, ...(await attemptGenerateEvidencePhoto(testo)) };
   } catch (err) {
     console.error('Groq (foto): chiamata fallita', err.message);
     const testo = pickFotoFallback();
-    return { testo, ...generateEvidencePhoto(testo) };
+    return { testo, ...(await attemptGenerateEvidencePhoto(testo)) };
   }
 }
 
