@@ -7,6 +7,7 @@
 
 const { SERVER } = require('./config');
 const { pickFotoFallback } = require('./imprevisti');
+const { buildEvidencePhotoUrl } = require('./imageGen');
 
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 
@@ -180,8 +181,14 @@ async function judge({ accusa, difesa, votiGiuria, imprevisto }) {
 }
 
 // Descrizione della foto-prova: la scrive SEMPRE Lia (l'AI), mai un giocatore.
+// Oltre al testo, genera anche l'immagine vera e propria (Pollinations.ai,
+// API gratuita senza key) a partire dalla descrizione: il risultato è
+// { testo, imageUrl }, e imageUrl è sempre valorizzato, anche nei fallback.
 async function describePhoto({ accusa, difesa }) {
-  if (!SERVER.groqApiKey) return pickFotoFallback();
+  if (!SERVER.groqApiKey) {
+    const testo = pickFotoFallback();
+    return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
+  }
   try {
     const { content, error } = await callGroq({
       system: FOTO_SYSTEM_PROMPT,
@@ -190,12 +197,17 @@ async function describePhoto({ accusa, difesa }) {
       temperature: 0.9,
       timeoutMs: 12000,
     });
-    if (error) return pickFotoFallback();
-    const testo = String(content || '').replace(/```/g, '').replace(/^["'\s]+|["'\s]+$/g, '').trim();
-    return testo ? testo.slice(0, 600) : pickFotoFallback();
+    if (error) {
+      const testo = pickFotoFallback();
+      return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
+    }
+    const pulito = String(content || '').replace(/```/g, '').replace(/^["'\s]+|["'\s]+$/g, '').trim();
+    const testo = pulito ? pulito.slice(0, 600) : pickFotoFallback();
+    return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
   } catch (err) {
     console.error('Groq (foto): chiamata fallita', err.message);
-    return pickFotoFallback();
+    const testo = pickFotoFallback();
+    return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
   }
 }
 

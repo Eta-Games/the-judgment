@@ -13,6 +13,7 @@ const { EVENTS, TIMERS, TIMER_SETTINGS, LIMITS } = require('./config');
 const { generateCode, sanitizeText, sanitizeNickname, createRateLimiter, pickRandom, createPausableTimer } = require('./utils');
 const groqJudge = require('./groqJudge');
 const { pickGiornalistaTemplate, composeGiornalistaText } = require('./imprevisti');
+const { buildEvidencePhotoUrl } = require('./imageGen');
 
 const allowSubmit = createRateLimiter(LIMITS.submitCooldownMs);
 
@@ -350,16 +351,18 @@ function createLobbyManager(io) {
     lobby.activePhase = 'imprevisto';
     io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_PENDING, { tipo: 'foto' });
 
-    let testo;
+    let risultato;
     try {
-      testo = await groqJudge.describePhoto({ accusa: trial.accusa, difesa: trial.difesa });
+      risultato = await groqJudge.describePhoto({ accusa: trial.accusa, difesa: trial.difesa });
     } catch (err) {
       console.error('Errore generando la foto-prova:', err);
-      testo = null;
+      risultato = null;
     }
     if (!lobby.trial || lobby.trial !== trial) return;
 
-    trial.imprevisto = { tipo: 'foto', testo: testo || 'La foto depositata agli atti è troppo sfocata: non si distingue nulla di utile.' };
+    const testo = (risultato && risultato.testo) || 'La foto depositata agli atti è troppo sfocata: non si distingue nulla di utile.';
+    const imageUrl = (risultato && risultato.imageUrl) || buildEvidencePhotoUrl(testo);
+    trial.imprevisto = { tipo: 'foto', testo, imageUrl };
     io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_REVEAL, { ...trial.imprevisto });
     setTimeout(() => startVotingPhase(lobby, trial), TIMERS.postImprevistoDelayMs || 1800);
   }
@@ -476,7 +479,7 @@ function createLobbyManager(io) {
           accusa: trial.accusa,
           difesa: trial.difesa,
           imprevisto: trial.imprevisto
-            ? { tipo: trial.imprevisto.tipo, testo: trial.imprevisto.testo, autore: trial.imprevisto.autore }
+            ? { tipo: trial.imprevisto.tipo, testo: trial.imprevisto.testo, autore: trial.imprevisto.autore, imageUrl: trial.imprevisto.imageUrl }
             : null,
           votiGiuria: votiGiuriaPerDestinatario,
           votoAI: aiResult.votoAI,
