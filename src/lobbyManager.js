@@ -13,7 +13,7 @@ const { EVENTS, TIMERS, TIMER_SETTINGS, LIMITS } = require('./config');
 const { generateCode, sanitizeText, sanitizeNickname, createRateLimiter, pickRandom, createPausableTimer } = require('./utils');
 const groqJudge = require('./groqJudge');
 const { pickGiornalistaTemplate, composeGiornalistaText } = require('./imprevisti');
-const { buildEvidencePhotoUrl } = require('./imageGen');
+const { generateEvidencePhoto } = require('./imageGen');
 
 const allowSubmit = createRateLimiter(LIMITS.submitCooldownMs);
 
@@ -272,7 +272,7 @@ function createLobbyManager(io) {
     }
     const accusatoreId = pickRandom(candidates);
 
-    lobby.trial = { imputatoId, accusatoreId, accusa: null, difesa: null, votes: new Map(), imprevisto: null };
+    lobby.trial = { imputatoId, accusatoreId, accusa: null, difesa: null, votes: new Map(), imprevisto: null, imprevistoPlan: null, fotoPrefetch: null };
 
     const roundNumber = match.roundIndex + 1;
     const totalRounds = match.order.length;
@@ -292,6 +292,16 @@ function createLobbyManager(io) {
     clearActiveTimer(lobby);
     trial.accusa = text;
 
+    // Decidiamo SUBITO (appena arriva l'accusa) se ci sarà un imprevisto e di
+    // che tipo: così, se sarà una foto-prova, la generazione (testo di Lia +
+    // immagine) può partire già ora in background, in parallelo a tutta la
+    // fase di difesa, invece che dopo. Quando servirà mostrarla sarà già
+    // pronta (o quasi), niente più attesa per i giocatori.
+    trial.imprevistoPlan = decideImprevistoPlan(lobby, trial);
+    if (trial.imprevistoPlan.tipo === 'foto') {
+      trial.fotoPrefetch = prefetchFoto(lobby, trial);
+    }
+
     const imputato = lobby.players.get(trial.imputatoId);
     const timer = createPausableTimer(lobby.settings.difesaSeconds * 1000, () => {
       submitDifesa(lobby, trial.imputatoId, "(l'imputato non ha presentato una difesa in tempo)");
@@ -304,6 +314,36 @@ function createLobbyManager(io) {
       endsAt: timer.endsAt(),
       // niente "accusatore": l'accusa resta anonima per tutti
     });
+  }
+
+  // Estrae a sorte se ci sarà un imprevisto in questo processo e, se sì, di
+  // che tipo. Chiamata una volta sola, appena l'accusa viene depositata.
+  function decideImprevistoPlan(lobby, trial) {
+    const chance = typeof TIMERS.imprevistoChance === 'number' ? TIMERS.imprevistoChance : 0.35;
+    const cronisti = [...lobby.players.keys()].filter((id) => id !== trial.imputatoId);
+    if (Math.random() >= chance || cronisti.length === 0) return { happens: false, tipo: null };
+    const tipo = Math.random() < 0.5 ? 'foto' : 'giornalista';
+    return { happens: true, tipo };
+  }
+
+  // Fa partire subito, senza attendere il resto del round, la generazione
+  // della foto-prova (testo di Lia via Groq + URL dell'immagine). Appena
+  // pronta, manda ai client un evento "silenzioso" di preload: il browser
+  // scarica già l'immagine in background (senza mostrarla), così quando
+  // arriva la vera rivelazione l'immagine è già in cache e appare istantanea.
+  function prefetchFoto(lobby, trial) {
+    return groqJudge.describePhoto({ accusa: trial.accusa, difesa: null })
+      .then((risultato) => {
+        if (!lobby.trial || lobby.trial !== trial) return risultato;
+        if (risultato && risultato.imageUrl) {
+          io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_FOTO_PRELOAD, { imageUrl: risultato.imageUrl });
+        }
+        return risultato;
+      })
+      .catch((err) => {
+        console.error('Errore nel prefetch della foto-prova:', err);
+        return null;
+      });
   }
 
   function submitDifesa(lobby, submitterId, text) {
@@ -336,14 +376,15 @@ function createLobbyManager(io) {
   }
 
   function maybeStartImprevisto(lobby, trial) {
-    const chance = typeof TIMERS.imprevistoChance === 'number' ? TIMERS.imprevistoChance : 0.35;
-    const cronisti = [...lobby.players.keys()].filter((id) => id !== trial.imputatoId);
-    if (Math.random() >= chance || cronisti.length === 0) {
-      return startVotingPhase(lobby, trial);
-    }
+    const plan = trial.imprevistoPlan;
+    if (!plan || !plan.happens) return startVotingPhase(lobby, trial);
 
-    const tipo = Math.random() < 0.5 ? 'foto' : 'giornalista';
-    if (tipo === 'foto') return startImprevistoFoto(lobby, trial);
+    if (plan.tipo === 'foto') return startImprevistoFoto(lobby, trial);
+
+    // Il pool di cronisti possibili va ricontrollato ora: qualcuno potrebbe
+    // essersi disconnesso tra l'accusa (quando il piano è stato deciso) e ora.
+    const cronisti = [...lobby.players.keys()].filter((id) => id !== trial.imputatoId);
+    if (cronisti.length === 0) return startVotingPhase(lobby, trial);
     return startImprevistoGiornalista(lobby, trial, pickRandom(cronisti));
   }
 
@@ -353,7 +394,12 @@ function createLobbyManager(io) {
 
     let risultato;
     try {
-      risultato = await groqJudge.describePhoto({ accusa: trial.accusa, difesa: trial.difesa });
+      // La generazione è già partita appena depositata l'accusa (vedi
+      // prefetchFoto): qui, nella stragrande maggioranza dei casi, la
+      // promise è già risolta e questo await è istantaneo.
+      risultato = trial.fotoPrefetch
+        ? await trial.fotoPrefetch
+        : await groqJudge.describePhoto({ accusa: trial.accusa, difesa: trial.difesa });
     } catch (err) {
       console.error('Errore generando la foto-prova:', err);
       risultato = null;
@@ -361,8 +407,10 @@ function createLobbyManager(io) {
     if (!lobby.trial || lobby.trial !== trial) return;
 
     const testo = (risultato && risultato.testo) || 'La foto depositata agli atti è troppo sfocata: non si distingue nulla di utile.';
-    const imageUrl = (risultato && risultato.imageUrl) || buildEvidencePhotoUrl(testo);
-    trial.imprevisto = { tipo: 'foto', testo, imageUrl };
+    const fallback = risultato ? risultato : generateEvidencePhoto(testo);
+    const imageUrl = fallback.imageUrl || null;
+    const censored = !!fallback.censored;
+    trial.imprevisto = { tipo: 'foto', testo, imageUrl, censored };
     io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_REVEAL, { ...trial.imprevisto });
     setTimeout(() => startVotingPhase(lobby, trial), TIMERS.postImprevistoDelayMs || 1800);
   }
@@ -479,7 +527,7 @@ function createLobbyManager(io) {
           accusa: trial.accusa,
           difesa: trial.difesa,
           imprevisto: trial.imprevisto
-            ? { tipo: trial.imprevisto.tipo, testo: trial.imprevisto.testo, autore: trial.imprevisto.autore, imageUrl: trial.imprevisto.imageUrl }
+            ? { tipo: trial.imprevisto.tipo, testo: trial.imprevisto.testo, autore: trial.imprevisto.autore, imageUrl: trial.imprevisto.imageUrl, censored: trial.imprevisto.censored }
             : null,
           votiGiuria: votiGiuriaPerDestinatario,
           votoAI: aiResult.votoAI,

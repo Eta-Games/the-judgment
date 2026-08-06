@@ -7,7 +7,7 @@
 
 const { SERVER } = require('./config');
 const { pickFotoFallback } = require('./imprevisti');
-const { buildEvidencePhotoUrl } = require('./imageGen');
+const { generateEvidencePhoto } = require('./imageGen');
 
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 
@@ -52,6 +52,11 @@ Regole:
 - Resta AMBIGUA: la foto deve poter aggravare o alleggerire la posizione
   dell'imputato, mai chiudere il caso da sola.
 - Tono serio ma con un dettaglio assurdo o comico coerente con il caso.
+- NON descrivere mai violenza grafica, sangue, cadaveri, armi puntate o usate
+  esplicitamente, nudita', contenuti sessuali, minori in contesti a rischio,
+  droghe pesanti o autolesionismo: se la scena comica lo suggerirebbe, resta
+  simbolica o fuori campo (un'ombra, un oggetto lasciato a terra, una sagoma
+  sfocata), mai esplicita.
 - Rispondi con il solo testo della descrizione, senza virgolette e senza premesse.`;
 
 function describeJury(votiGiuria) {
@@ -183,11 +188,14 @@ async function judge({ accusa, difesa, votiGiuria, imprevisto }) {
 // Descrizione della foto-prova: la scrive SEMPRE Lia (l'AI), mai un giocatore.
 // Oltre al testo, genera anche l'immagine vera e propria (Pollinations.ai,
 // API gratuita senza key) a partire dalla descrizione: il risultato è
-// { testo, imageUrl }, e imageUrl è sempre valorizzato, anche nei fallback.
+// { testo, imageUrl, censored }. Se il testo tocca temi sensibili (violenza
+// grafica, contenuti sessuali, minori, autolesionismo, ecc.) l'immagine NON
+// viene generata: imageUrl è null e censored è true, e il frontend mostra un
+// placeholder "prova secretata" al posto della foto.
 async function describePhoto({ accusa, difesa }) {
   if (!SERVER.groqApiKey) {
     const testo = pickFotoFallback();
-    return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
+    return { testo, ...generateEvidencePhoto(testo) };
   }
   try {
     const { content, error } = await callGroq({
@@ -199,15 +207,15 @@ async function describePhoto({ accusa, difesa }) {
     });
     if (error) {
       const testo = pickFotoFallback();
-      return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
+      return { testo, ...generateEvidencePhoto(testo) };
     }
     const pulito = String(content || '').replace(/```/g, '').replace(/^["'\s]+|["'\s]+$/g, '').trim();
     const testo = pulito ? pulito.slice(0, 600) : pickFotoFallback();
-    return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
+    return { testo, ...generateEvidencePhoto(testo) };
   } catch (err) {
     console.error('Groq (foto): chiamata fallita', err.message);
     const testo = pickFotoFallback();
-    return { testo, imageUrl: buildEvidencePhotoUrl(testo) };
+    return { testo, ...generateEvidencePhoto(testo) };
   }
 }
 
