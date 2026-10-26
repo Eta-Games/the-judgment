@@ -1,0 +1,41 @@
+[Unit]
+Description=The Judgement - server multiplayer (tribunale virtuale)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+WorkingDirectory=__INSTALL_DIR__
+Environment=NODE_ENV=production
+EnvironmentFile=__INSTALL_DIR__/.env
+ExecStart=__NODE_BIN__ __INSTALL_DIR__/server.js
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+
+# Indurimento: il server scrive solo sul journal, ascolta su una porta alta
+# e chiama le API Groq in uscita. (Niente MemoryDenyWriteExecute: V8 ha
+# bisogno di memoria W+X per il JIT.)
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+# AF_NETLINK serve a glibc per risolvere i nomi (DNS) con getaddrinfo.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

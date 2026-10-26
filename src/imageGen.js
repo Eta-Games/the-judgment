@@ -1,68 +1,64 @@
-// Generazione dell'immagine per la foto-prova dell'imprevisto "La Foto".
+// Immagine della foto-prova dell'imprevisto "La Foto".
 //
-// Usa Pollinations.ai (https://pollinations.ai): API di image-generation
-// completamente gratuita e senza bisogno di API key. Basta costruire un URL
-// GET con il prompt nel path: l'URL stesso è l'immagine, quindi il client
-// (browser) può usarlo direttamente in un tag <img src="...">.
+// La descrizione della scena la scrive Lia (l'AI, vedi groqJudge.js); qui si
+// decide COME diventa un'immagine, in base a IMAGE_PROVIDER nel .env:
 //
-// Filosofia sulla sicurezza: qui NON si tenta di indovinare a monte se una
-// descrizione è "a rischio" (niente liste di parole vietate scritte da noi).
-// Si prova SEMPRE a generare l'immagine; è Pollinations stessa, con il
-// parametro safe=true, a decidere se il contenuto va bloccato — in quel caso
-// risponde con un errore invece dell'immagine. Solo se succede questo
-// mostriamo il placeholder "censurato" al giocatore.
+//  - 'perchance' (default): l'API immagini di Perchance (https://perchance.org,
+//    senza chiavi) è un'API *da browser*: si usa da una pagina web con un
+//    iframe + postMessage. Non si può chiamare da Node. Quindi il server NON
+//    genera nulla: sceglie UN client (il primo a rispondere a un ping, cioè
+//    quello più veloce), gli manda il prompt e riceve da lui l'URL
+//    dell'immagine, che poi gira a tutti. Così tutti vedono la stessa foto.
+//    Vedi lobbyManager.js (assignFotoGenerator) e README.md, "Immagini".
+//
+//  - 'pollinations': vecchio metodo. Il server costruisce un URL
+//    image.pollinations.ai e controlla che risponda con un'immagine.
+//
+//  - 'none': nessuna immagine, solo la descrizione scritta.
+//
+// Risultato sempre uniforme:
+//   { provider, imageUrl, censored, unavailable, prompt?, negativePrompt?, seed? }
 
-const POLLINATIONS_BASE = 'https://image.pollinations.ai/prompt/';
+const crypto = require('crypto');
+const { SERVER } = require('./config');
 
-// Prefisso di stile per dare a tutte le foto-prova un look coerente:
-// scattate male, sgranate, in bianco e nero, tipo prova forense da tribunale.
+// Stile comune a tutte le foto-prova: scattate male, sgranate, tipo prova
+// forense da tribunale. In inglese, perché i generatori lo capiscono meglio.
 const STYLE_PREFIX =
   'grainy black and white forensic evidence photo, courtroom evidence photograph, ' +
   'low quality flash photo, security camera still, ';
 
-/**
- * Costruisce l'URL dell'immagine per la foto-prova a partire dalla
- * descrizione testuale (scritta da Lia). Non fa nessuna chiamata di rete:
- * l'URL è di per sé la richiesta di generazione (Pollinations genera al
- * volo quando l'URL viene effettivamente richiesto).
- *
- * @param {string} description - descrizione della foto (italiano va bene)
- * @param {number} [seed] - seed opzionale per rendere l'immagine riproducibile
- * @returns {string} URL dell'immagine
- */
-function buildEvidencePhotoUrl(description, seed) {
-  const testo = String(description || '').trim().slice(0, 400);
-  const prompt = `${STYLE_PREFIX}${testo}`;
-  const encodedPrompt = encodeURIComponent(prompt);
+const NEGATIVE_PROMPT =
+  'text, caption, watermark, logo, signature, frame, border, colorful, deformed, extra limbs';
 
+const POLLINATIONS_BASE = 'https://image.pollinations.ai/prompt/';
+
+function buildEvidencePrompt(description) {
+  const testo = String(description || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+  return `${STYLE_PREFIX}${testo}`;
+}
+
+function newSeed() {
+  return crypto.randomInt(1_000_000_000);
+}
+
+// --- Pollinations (opzionale) ---------------------------------------------
+
+function buildPollinationsUrl(prompt, seed) {
   const params = new URLSearchParams({
     width: '640',
     height: '640',
     nologo: 'true',
-    safe: 'true', // lascia decidere a Pollinations se il contenuto va bloccato
+    safe: SERVER.pollinationsSafe ? 'true' : 'false',
+    seed: String(seed),
   });
-  const usedSeed = Number.isFinite(seed) ? seed : Math.floor(Math.random() * 1_000_000);
-  params.set('seed', String(usedSeed));
-
-  return `${POLLINATIONS_BASE}${encodedPrompt}?${params.toString()}`;
+  return `${POLLINATIONS_BASE}${encodeURIComponent(prompt)}?${params.toString()}`;
 }
 
-/**
- * Prova DAVVERO a generare l'immagine (richiesta HTTP lato server, così
- * possiamo controllare l'esito prima di mandarla ai giocatori). Tre esiti
- * possibili:
- *  - successo: { imageUrl, censored: false, unavailable: false }
- *  - Pollinations ha bloccato il contenuto per policy (safe=true attivo):
- *    { imageUrl: null, censored: true, unavailable: false }
- *  - il servizio non è raggiungibile / troppo lento (problema di rete, non
- *    di contenuto): { imageUrl: null, censored: false, unavailable: true }
- *
- * @param {string} description
- * @param {number} [seed]
- * @param {number} [timeoutMs]
- */
-async function attemptGenerateEvidencePhoto(description, seed, timeoutMs = 10000) {
-  const imageUrl = buildEvidencePhotoUrl(description, seed);
+// Prova DAVVERO a generare l'immagine (richiesta lato server) per sapere se è
+// stata bloccata da Pollinations o se il servizio è solo irraggiungibile.
+async function attemptPollinations(prompt, seed, timeoutMs = 10000) {
+  const imageUrl = buildPollinationsUrl(prompt, seed);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -71,12 +67,8 @@ async function attemptGenerateEvidencePhoto(description, seed, timeoutMs = 10000
     if (res.ok && contentType.startsWith('image/')) {
       return { imageUrl, censored: false, unavailable: false };
     }
-    // Pollinations ha risposto ma non con un'immagine: con safe=true attivo
-    // è quasi sempre il segnale che il contenuto è stato bloccato per policy.
     return { imageUrl: null, censored: true, unavailable: false };
   } catch (err) {
-    // Errore di rete/timeout: il servizio non è raggiungibile ora, non è un
-    // blocco per contenuto. Non lo trattiamo come "censurato".
     console.error('Pollinations non raggiungibile:', err.message);
     return { imageUrl: null, censored: false, unavailable: true };
   } finally {
@@ -84,4 +76,43 @@ async function attemptGenerateEvidencePhoto(description, seed, timeoutMs = 10000
   }
 }
 
-module.exports = { buildEvidencePhotoUrl, attemptGenerateEvidencePhoto };
+/**
+ * Prepara l'immagine per la foto-prova a partire dalla descrizione della scena.
+ * @param {string} description - scena (meglio se in inglese)
+ */
+async function prepareEvidenceImage(description) {
+  const prompt = buildEvidencePrompt(description);
+  const seed = newSeed();
+
+  switch (SERVER.imageProvider) {
+    case 'perchance':
+      return {
+        provider: 'perchance',
+        prompt,
+        negativePrompt: NEGATIVE_PROMPT,
+        seed,
+        imageUrl: null,
+        censored: false,
+        unavailable: false,
+      };
+    case 'pollinations':
+      return { provider: 'pollinations', ...(await attemptPollinations(prompt, seed)) };
+    default:
+      return { provider: 'none', imageUrl: null, censored: false, unavailable: true };
+  }
+}
+
+// Accetta solo URL https verso gli host consentiti (PERCHANCE_IMAGE_HOSTS).
+// L'URL arriva da un client e viene rimandato a tutti: va controllato.
+function validateImageUrl(raw) {
+  if (typeof raw !== 'string' || raw.length > 600) return null;
+  let u;
+  try { u = new URL(raw); } catch { return null; }
+  if (u.protocol !== 'https:' || u.username || u.password) return null;
+  const host = u.hostname.toLowerCase();
+  const ok = SERVER.imageHosts.some((h) => host === h || host.endsWith('.' + h));
+  if (!ok) console.warn(`[The Judgement] URL immagine rifiutato: host '${host}' non in PERCHANCE_IMAGE_HOSTS.`);
+  return ok ? u.toString() : null;
+}
+
+module.exports = { validateImageUrl, prepareEvidenceImage, buildEvidencePrompt, STYLE_PREFIX, NEGATIVE_PROMPT };

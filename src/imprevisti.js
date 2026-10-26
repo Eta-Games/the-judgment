@@ -31,14 +31,27 @@ const GIORNALISTA_TEMPLATES = [
   { parts: ['Secondo un perito, la scena è compatibile con ', '.'] },
 ];
 
-// Descrizioni di riserva per l'imprevisto "foto", usate solo se Lia (l'AI)
-// non è raggiungibile: restano volutamente ambigue, così il giudice deve
-// interpretarle.
+// Scene di riserva per l'imprevisto "foto", usate solo se Lia (l'AI) non è
+// raggiungibile: restano volutamente ambigue, così il giudice deve
+// interpretarle. `it` è il testo mostrato ai giocatori, `en` la stessa scena
+// in inglese per il generatore di immagini.
 const FOTO_FALLBACK = [
-  'Nella foto si intravede l\'imputato di spalle, illuminato da un lampione, con qualcosa di scuro tra le mani: l\'immagine è mossa e non permette di capire di cosa si tratti.',
-  'La foto mostra il luogo dei fatti dall\'alto: tutto è in ordine tranne una sedia rovesciata e un\'impronta che si allontana dalla scena.',
-  'Nell\'inquadratura appare un orologio da parete fermo su un\'ora sospetta, e sullo sfondo una porta socchiusa che nessuno ricorda di aver aperto.',
-  'Nella foto l\'imputato sorride verso l\'obiettivo mentre, dietro di lui, si svolge esattamente ciò di cui è accusato.',
+  {
+    it: 'Nella foto si intravede l\'imputato di spalle, illuminato da un lampione, con qualcosa di scuro tra le mani: l\'immagine è mossa e non permette di capire di cosa si tratti.',
+    en: 'a man seen from behind under a street lamp at night, holding something dark in his hands, motion blur',
+  },
+  {
+    it: 'La foto mostra il luogo dei fatti dall\'alto: tutto è in ordine tranne una sedia rovesciata e un\'impronta che si allontana dalla scena.',
+    en: 'overhead view of a tidy room, only an overturned chair and a single footprint leading away',
+  },
+  {
+    it: 'Nell\'inquadratura appare un orologio da parete fermo su un\'ora sospetta, e sullo sfondo una porta socchiusa che nessuno ricorda di aver aperto.',
+    en: 'a wall clock stopped at a suspicious hour, a half-open door in the dark background',
+  },
+  {
+    it: 'Nella foto l\'imputato sorride verso l\'obiettivo mentre, dietro di lui, si svolge esattamente ciò di cui è accusato.',
+    en: 'a man smiling at the camera while a chaotic scene unfolds behind him, flash photo',
+  },
 ];
 
 function pickGiornalistaTemplate() {
@@ -62,7 +75,8 @@ function composeGiornalistaText(parts, blanks) {
 }
 
 function pickFotoFallback() {
-  return FOTO_FALLBACK[Math.floor(Math.random() * FOTO_FALLBACK.length)];
+  const f = FOTO_FALLBACK[Math.floor(Math.random() * FOTO_FALLBACK.length)];
+  return { it: f.it, en: f.en };
 }
 
 module.exports = {

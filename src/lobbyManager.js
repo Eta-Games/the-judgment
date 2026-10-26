@@ -9,13 +9,12 @@
 // rivincita) e mettere in pausa il timer attivo in qualsiasi momento.
 // Il client resta "dumb": si limita a mostrare quello che il server manda.
 
-const { EVENTS, TIMERS, TIMER_SETTINGS, LIMITS } = require('./config');
-const { generateCode, sanitizeText, sanitizeNickname, createRateLimiter, pickRandom, createPausableTimer } = require('./utils');
+const { EVENTS, TIMERS, TIMER_SETTINGS, LIMITS, SERVER } = require('./config');
+const { generateCode, sanitizeText, sanitizeNickname, nameKey, allowCooldown, pickRandom, createPausableTimer, withTimeout } = require('./utils');
 const groqJudge = require('./groqJudge');
 const { pickGiornalistaTemplate, composeGiornalistaText } = require('./imprevisti');
-const { attemptGenerateEvidencePhoto } = require('./imageGen');
-
-const allowSubmit = createRateLimiter(LIMITS.submitCooldownMs);
+const { prepareEvidenceImage, validateImageUrl } = require('./imageGen');
+const crypto = require('crypto');
 
 function shuffle(array) {
   const arr = array.slice();
@@ -24,6 +23,26 @@ function shuffle(array) {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+// Cosa del risultato immagine viene mandato ai client: solo i dati utili a
+// mostrarla/generarla, mai campi interni.
+function publicImage(image) {
+  if (!image) return null;
+  if (image.provider === 'perchance') {
+    return { provider: 'perchance' }; // il prompt lo riceve solo il client che genera
+  }
+  return { provider: image.provider };
+}
+
+// Forma pubblica di un imprevisto (reveal e verdetto): niente id interni dei
+// socket, niente template.
+function publicImprevisto(imp) {
+  if (!imp) return null;
+  if (imp.tipo === 'foto') {
+    return { tipo: 'foto', testo: imp.testo, imageUrl: imp.imageUrl || null, censored: !!imp.censored, image: publicImage(imp.image) };
+  }
+  return { tipo: 'giornalista', testo: imp.testo, autore: imp.autore };
 }
 
 function defaultSettings() {
@@ -42,6 +61,32 @@ function clampSetting(key, value, fallback) {
 function createLobbyManager(io) {
   /** @type {Map<string, Lobby>} */
   const lobbies = new Map();
+  // ip -> { count, resetAt }: tentativi di ingresso con codice sbagliato
+  const joinFailures = new Map();
+
+  function isJoinBlocked(ip) {
+    const e = joinFailures.get(ip);
+    return !!e && e.count >= LIMITS.joinFailuresMax && Date.now() < e.resetAt;
+  }
+
+  function registerJoinFailure(ip) {
+    const now = Date.now();
+    const e = joinFailures.get(ip);
+    if (!e || now >= e.resetAt) joinFailures.set(ip, { count: 1, resetAt: now + LIMITS.joinFailuresWindowMs });
+    else e.count += 1;
+  }
+
+  function countLobbiesByIp(ip) {
+    let n = 0;
+    for (const l of lobbies.values()) if (l.creatorIp === ip) n += 1;
+    return n;
+  }
+
+  function nameTaken(lobby, nickname) {
+    const key = nameKey(nickname);
+    for (const p of lobby.players.values()) if (nameKey(p.nome) === key) return true;
+    return false;
+  }
 
   // ---------------------------------------------------------------------
   // Helper di stato/broadcast
@@ -50,6 +95,7 @@ function createLobbyManager(io) {
   function publicLobbiesSnapshot() {
     return [...lobbies.values()]
       .filter((l) => l.pubblica && l.state === 'lobby')
+      .slice(0, 50)
       .map((l) => ({
         code: l.code,
         host: l.players.get(l.hostId)?.nome || '???',
@@ -74,10 +120,12 @@ function createLobbyManager(io) {
     socket.emit(EVENTS.ERROR, { message });
   }
 
-  function newLobby(pubblica) {
+  function newLobby(pubblica, creatorIp) {
     const code = generateCode(lobbies);
     const lobby = {
       code,
+      creatorIp: creatorIp || null,
+      lastActivity: Date.now(),
       pubblica: !!pubblica,
       hostId: null,
       players: new Map(), // socketId -> {id, nome}
@@ -132,7 +180,12 @@ function createLobbyManager(io) {
     if (!nickname) return sendError(socket, 'Nome non valido.');
     if (socket.data.lobbyCode) return sendError(socket, 'Sei già in un tribunale.');
 
-    const lobby = newLobby(!!payload.pubblica);
+    if (lobbies.size >= LIMITS.maxLobbies) return sendError(socket, 'Il server è pieno: riprova tra qualche minuto.');
+    const ip = socket.data.ip;
+    if (ip && countLobbiesByIp(ip) >= LIMITS.maxLobbiesPerIp) return sendError(socket, 'Hai già troppi tribunali aperti.');
+    if (!allowCooldown(socket, 'create', 2000)) return sendError(socket, 'Rallenta un attimo.');
+
+    const lobby = newLobby(!!payload.pubblica, ip);
     joinSocketToLobby(socket, lobby, nickname, true);
   }
 
@@ -142,19 +195,33 @@ function createLobbyManager(io) {
     if (!nickname) return sendError(socket, 'Nome non valido.');
     if (socket.data.lobbyCode) return sendError(socket, 'Sei già in un tribunale.');
 
+    // Il codice è la "password" delle lobby private: limitiamo i tentativi
+    // sbagliati per indirizzo, così non si può indovinare a forza bruta.
+    const ip = socket.data.ip || 'unknown';
+    if (isJoinBlocked(ip)) return sendError(socket, 'Troppi tentativi: riprova tra un minuto.');
+
     const lobby = lobbies.get(code);
-    if (!lobby) return sendError(socket, 'Codice tribunale non trovato.');
+    if (!lobby) {
+      registerJoinFailure(ip);
+      return sendError(socket, 'Codice tribunale non trovato.');
+    }
     if (lobby.state !== 'lobby' && lobby.state !== 'countdown') {
       return sendError(socket, 'Il processo è già in corso: non puoi entrare a metà partita.');
     }
     if (lobby.players.size >= LIMITS.maxPlayersPerLobby) {
       return sendError(socket, 'Questo tribunale ha già raggiunto il numero massimo di giocatori.');
     }
+    // Nomi unici: la classifica è per nome e nell'accusa/verdetto un nome
+    // doppio permetterebbe di spacciarsi per un altro giocatore.
+    if (nameTaken(lobby, nickname)) {
+      return sendError(socket, 'Esiste già un giocatore con questo nome: scegline un altro.');
+    }
 
     joinSocketToLobby(socket, lobby, nickname, false);
   }
 
   function handleListPublic(socket) {
+    if (!allowCooldown(socket, 'list', 500)) return;
     socket.emit(EVENTS.LOBBY_LIST_RESULT, { lobbies: publicLobbiesSnapshot() });
   }
 
@@ -274,6 +341,15 @@ function createLobbyManager(io) {
 
     lobby.trial = { imputatoId, accusatoreId, accusa: null, difesa: null, votes: new Map(), imprevisto: null, imprevistoPlan: null, fotoPrefetch: null };
 
+    // Imprevisto e (se è una foto) giocatore che la genererà si decidono ORA,
+    // a inizio round: il giocatore più veloce viene scelto e "scaldato" subito,
+    // così quando l'accusa è pronta il prompt parte senza altre attese e
+    // l'immagine si genera in parallelo a tutta la fase di difesa.
+    lobby.trial.imprevistoPlan = decideImprevistoPlan(lobby, lobby.trial);
+    if (lobby.trial.imprevistoPlan.tipo === 'foto' && SERVER.imageProvider === 'perchance') {
+      reserveFotoGenerator(lobby, lobby.trial);
+    }
+
     const roundNumber = match.roundIndex + 1;
     const totalRounds = match.order.length;
 
@@ -292,13 +368,10 @@ function createLobbyManager(io) {
     clearActiveTimer(lobby);
     trial.accusa = text;
 
-    // Decidiamo SUBITO (appena arriva l'accusa) se ci sarà un imprevisto e di
-    // che tipo: così, se sarà una foto-prova, la generazione (testo di Lia +
-    // immagine) può partire già ora in background, in parallelo a tutta la
-    // fase di difesa, invece che dopo. Quando servirà mostrarla sarà già
-    // pronta (o quasi), niente più attesa per i giocatori.
-    trial.imprevistoPlan = decideImprevistoPlan(lobby, trial);
-    if (trial.imprevistoPlan.tipo === 'foto') {
+    // L'imprevisto è già deciso da startRound. Se è una foto, ora che c'è
+    // l'accusa parte la scena di Lia e subito dopo la generazione
+    // dell'immagine sul giocatore già scelto, in parallelo alla difesa.
+    if (trial.imprevistoPlan && trial.imprevistoPlan.tipo === 'foto') {
       trial.fotoPrefetch = prefetchFoto(lobby, trial);
     }
 
@@ -326,17 +399,122 @@ function createLobbyManager(io) {
     return { happens: true, tipo };
   }
 
+  // ---------------------------------------------------------------------
+  // Foto-prova generata da UN solo client
+  // ---------------------------------------------------------------------
+  // Il primo giocatore che risponde al ping è quello con la latenza più
+  // bassa: genera l'immagine con Perchance (nel suo browser) e manda
+  // l'URL al server, che lo rigira a tutti. Se fallisce o non risponde si
+  // passa al successivo (max 3 tentativi), altrimenti resta il solo testo.
+  const FOTO_GEN_TIMEOUT_MS = 50000;
+  const FOTO_GEN_MAX_ATTEMPTS = 3;
+
+  function pickFastestPlayer(lobby, exclude) {
+    return new Promise((resolve) => {
+      let pending = 0;
+      let done = false;
+      for (const id of lobby.players.keys()) {
+        if (exclude.has(id)) continue;
+        const s = io.sockets.sockets.get(id);
+        if (!s) continue;
+        pending += 1;
+        s.timeout(2000).emit(EVENTS.NET_PING, (err) => {
+          pending -= 1;
+          if (done) return;
+          if (!err) { done = true; resolve(id); } else if (pending === 0) resolve(null);
+        });
+      }
+      if (pending === 0) resolve(null);
+    });
+  }
+
+  function finishFoto(trial, url) {
+    const gen = trial.fotoGen;
+    if (!gen || gen.done) return;
+    gen.done = true;
+    clearTimeout(gen.timer);
+    gen.resolve(url);
+  }
+
+  async function assignFotoGenerator(lobby, trial) {
+    const gen = trial.fotoGen;
+    if (!gen || gen.done || lobby.trial !== trial) return;
+    clearTimeout(gen.timer);
+    if (gen.attempts >= FOTO_GEN_MAX_ATTEMPTS) return finishFoto(trial, null);
+    if (gen.reserving) await gen.reserving; // scelta fatta a inizio round
+    if (gen.done || lobby.trial !== trial) return;
+    let id;
+    if (gen.reserved && !gen.tried.has(gen.reserved) && lobby.players.has(gen.reserved)) {
+      id = gen.reserved; // il più veloce, già scelto e scaldato
+    } else {
+      id = await pickFastestPlayer(lobby, gen.tried);
+    }
+    if (gen.done || lobby.trial !== trial) return;
+    if (!id) return finishFoto(trial, null);
+    gen.attempts += 1;
+    gen.tried.add(id);
+    gen.socketId = id;
+    gen.token = crypto.randomBytes(8).toString('hex');
+    io.to(id).emit(EVENTS.TRIAL_FOTO_GENERATE, {
+      token: gen.token, prompt: gen.image.prompt, negativePrompt: gen.image.negativePrompt, seed: gen.image.seed,
+    });
+    gen.timer = setTimeout(() => assignFotoGenerator(lobby, trial), FOTO_GEN_TIMEOUT_MS);
+    return undefined;
+  }
+
+  function newFotoGen(trial) {
+    const gen = { image: null, tried: new Set(), attempts: 0, socketId: null, token: null, timer: null, done: false, resolve: null, reserved: null, reserving: null };
+    trial.fotoGen = gen;
+    trial.fotoImagePromise = new Promise((resolve) => { gen.resolve = resolve; });
+    return gen;
+  }
+
+  // A inizio round: sceglie il giocatore più veloce e gli dice di prepararsi.
+  function reserveFotoGenerator(lobby, trial) {
+    const gen = newFotoGen(trial);
+    gen.reserving = pickFastestPlayer(lobby, gen.tried).then((id) => {
+      gen.reserved = id;
+      if (id && lobby.trial === trial) io.to(id).emit(EVENTS.TRIAL_FOTO_PREPARE, {});
+    });
+  }
+
+  // Quando il prompt è pronto: se il giocatore era già stato scelto, parte subito.
+  function startFotoGeneration(lobby, trial, image) {
+    if (!image || image.provider !== 'perchance') return;
+    const gen = trial.fotoGen || newFotoGen(trial);
+    if (gen.image) return; // già partita
+    gen.image = image;
+    assignFotoGenerator(lobby, trial);
+  }
+
+  function handleFotoResult(socket, payload) {
+    const lobby = currentLobby(socket);
+    const trial = lobby && lobby.trial;
+    const gen = trial && trial.fotoGen;
+    if (!gen || gen.done || gen.socketId !== socket.id || payload.token !== gen.token) return;
+    const url = payload.failed ? null : validateImageUrl(payload.imageUrl);
+    if (!url) return assignFotoGenerator(lobby, trial); // prossimo giocatore più veloce
+    finishFoto(trial, url);
+    // Gli altri client scaricano l'immagine in background, in attesa del reveal.
+    io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_FOTO_PRELOAD, { imageUrl: url });
+    return undefined;
+  }
+
   // Fa partire subito, senza attendere il resto del round, la generazione
   // della foto-prova (testo di Lia via Groq + URL dell'immagine). Appena
   // pronta, manda ai client un evento "silenzioso" di preload: il browser
   // scarica già l'immagine in background (senza mostrarla), così quando
   // arriva la vera rivelazione l'immagine è già in cache e appare istantanea.
   function prefetchFoto(lobby, trial) {
-    return groqJudge.describePhoto({ accusa: trial.accusa, difesa: null })
+    return withTimeout(groqJudge.describePhoto({ accusa: trial.accusa, difesa: null }), 30000, null)
       .then((risultato) => {
         if (!lobby.trial || lobby.trial !== trial) return risultato;
-        if (risultato && risultato.imageUrl) {
-          io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_FOTO_PRELOAD, { imageUrl: risultato.imageUrl });
+        const image = risultato && risultato.image;
+        if (image && image.imageUrl) {
+          io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_FOTO_PRELOAD, { imageUrl: image.imageUrl });
+        } else {
+          // Perchance: l'immagine parte subito, durante la difesa.
+          startFotoGeneration(lobby, trial, image);
         }
         return risultato;
       })
@@ -399,7 +577,7 @@ function createLobbyManager(io) {
       // promise è già risolta e questo await è istantaneo.
       risultato = trial.fotoPrefetch
         ? await trial.fotoPrefetch
-        : await groqJudge.describePhoto({ accusa: trial.accusa, difesa: trial.difesa });
+        : await withTimeout(groqJudge.describePhoto({ accusa: trial.accusa, difesa: trial.difesa }), 30000, null);
     } catch (err) {
       console.error('Errore generando la foto-prova:', err);
       risultato = null;
@@ -407,14 +585,17 @@ function createLobbyManager(io) {
     if (!lobby.trial || lobby.trial !== trial) return;
 
     const testo = (risultato && risultato.testo) || 'La foto depositata agli atti è troppo sfocata: non si distingue nulla di utile.';
-    // Se il prefetch non è mai partito (caso limite: nessun trial.fotoPrefetch
-    // per qualche motivo) o è totalmente fallito, tenta un'ultima volta,
-    // sempre lasciando decidere a Pollinations se generare o bloccare.
-    const esito = risultato || (await attemptGenerateEvidencePhoto(testo));
-    const imageUrl = esito.imageUrl || null;
-    const censored = !!esito.censored;
-    trial.imprevisto = { tipo: 'foto', testo, imageUrl, censored };
-    io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_REVEAL, { ...trial.imprevisto });
+    const image = (risultato && risultato.image) || (await prepareEvidenceImage(testo));
+    if (lobby.trial !== trial) return;
+    let imageUrl = image.imageUrl || null;
+    startFotoGeneration(lobby, trial, image); // no-op se è già partita nel prefetch
+    if (trial.fotoGen) {
+      imageUrl = await withTimeout(trial.fotoImagePromise, 30000, null);
+      finishFoto(trial, imageUrl); // se è scaduto il tempo, ferma i tentativi
+      if (lobby.trial !== trial) return;
+    }
+    trial.imprevisto = { tipo: 'foto', testo, imageUrl, censored: !!image.censored, image };
+    io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_REVEAL, publicImprevisto(trial.imprevisto));
     setTimeout(() => startVotingPhase(lobby, trial), TIMERS.postImprevistoDelayMs || 1800);
   }
 
@@ -461,7 +642,7 @@ function createLobbyManager(io) {
     if (lobby.activePhase !== 'imprevisto') return sendError(socket, 'Non è il momento di pubblicare.');
     const imprevisto = lobby.trial.imprevisto;
     if (!imprevisto || imprevisto.cronistaId !== socket.id) return sendError(socket, 'Non sei tu il cronista di questo round.');
-    if (!allowSubmit(socket.id)) return sendError(socket, 'Rallenta un attimo.');
+    if (!allowCooldown(socket, 'giornalista', LIMITS.submitCooldownMs)) return sendError(socket, 'Rallenta un attimo.');
     submitGiornalista(lobby, socket.id, payload.blanks);
   }
 
@@ -485,18 +666,29 @@ function createLobbyManager(io) {
 
     let aiResult;
     try {
-      aiResult = await groqJudge.judge({ accusa: trial.accusa, difesa: trial.difesa, votiGiuria, imprevisto: trial.imprevisto });
+      aiResult = await withTimeout(
+        groqJudge.judge({ accusa: trial.accusa, difesa: trial.difesa, votiGiuria, imprevisto: trial.imprevisto }),
+        30000,
+        null
+      );
     } catch (err) {
       console.error('Errore imprevisto nel giudice AI:', err);
-      aiResult = { votoAI: 'assolvi', motivazioneAI: 'Errore interno del giudice AI: beneficio del dubbio concesso.' };
+      aiResult = null;
+    }
+    if (!aiResult) {
+      aiResult = { votoAI: 'assolvi', motivazioneAI: 'Il giudice AI non è riuscito a pronunciarsi: beneficio del dubbio concesso.' };
     }
 
-    setTimeout(() => revealVerdict(lobby, aiResult), TIMERS.aiJudgingDelayMs);
+    // Mentre il giudice ragionava il round può essere cambiato (imputato
+    // disconnesso, lobby chiusa): un verdetto vecchio non deve mai finire
+    // attribuito al processo successivo.
+    if (!lobby.trial || lobby.trial !== trial) return;
+    setTimeout(() => revealVerdict(lobby, trial, aiResult), TIMERS.aiJudgingDelayMs);
   }
 
-  function revealVerdict(lobby, aiResult) {
-    const trial = lobby.trial;
-    if (!trial) return;
+  function revealVerdict(lobby, trial, aiResult) {
+    if (!trial || lobby.trial !== trial || trial.revealed || lobbies.get(lobby.code) !== lobby) return;
+    trial.revealed = true;
 
     const allVotes = [...trial.votes.entries()].map(([socketId, decisione]) => ({
       socketId,
@@ -529,9 +721,7 @@ function createLobbyManager(io) {
         io.to(socketId).emit(EVENTS.TRIAL_VERDICT, {
           accusa: trial.accusa,
           difesa: trial.difesa,
-          imprevisto: trial.imprevisto
-            ? { tipo: trial.imprevisto.tipo, testo: trial.imprevisto.testo, autore: trial.imprevisto.autore, imageUrl: trial.imprevisto.imageUrl, censored: trial.imprevisto.censored }
-            : null,
+          imprevisto: publicImprevisto(trial.imprevisto),
           votiGiuria: votiGiuriaPerDestinatario,
           votoAI: aiResult.votoAI,
           motivazioneAI: aiResult.motivazioneAI,
@@ -570,7 +760,7 @@ function createLobbyManager(io) {
     if (!lobby || !lobby.trial) return sendError(socket, 'Non è il momento di depositare un\'accusa.');
     if (lobby.activePhase !== 'accusa') return sendError(socket, 'L\'accusa di questo round è già stata depositata.');
     if (lobby.trial.accusatoreId !== socket.id) return sendError(socket, 'Non è il tuo turno di accusare.');
-    if (!allowSubmit(socket.id, 'accusa')) return sendError(socket, 'Aspetta qualche secondo prima di reinviare.');
+    if (!allowCooldown(socket, 'accusa', LIMITS.submitCooldownMs)) return sendError(socket, 'Aspetta qualche secondo prima di reinviare.');
 
     const text = sanitizeText(payload.text, LIMITS.accusaMaxLen);
     if (!text) return sendError(socket, 'Scrivi un\'accusa prima di inviarla.');
@@ -583,7 +773,7 @@ function createLobbyManager(io) {
     if (!lobby || !lobby.trial) return sendError(socket, 'Nessun processo in corso.');
     if (lobby.trial.imputatoId !== socket.id) return sendError(socket, 'Solo l\'imputato può presentare la difesa.');
     if (lobby.activePhase !== 'difesa') return sendError(socket, 'Fase della difesa già conclusa.');
-    if (!allowSubmit(socket.id, 'difesa')) return;
+    if (!allowCooldown(socket, 'difesa', LIMITS.submitCooldownMs)) return;
 
     const text = sanitizeText(payload.text, LIMITS.difesaMaxLen) || "(l'imputato non ha presentato una difesa)";
     submitDifesa(lobby, socket.id, text);
@@ -687,6 +877,14 @@ function createLobbyManager(io) {
 
     lobby.players.delete(socket.id);
     socket.leave(lobby.code);
+    // Il voto di chi è uscito non deve più contare: altrimenti "voti ricevuti"
+    // può raggiungere la dimensione della giuria prima che tutti i presenti
+    // abbiano votato e il processo si chiuderebbe in anticipo.
+    if (lobby.trial) lobby.trial.votes.delete(socket.id);
+    if (lobby.rematchVotes) lobby.rematchVotes.delete(socket.id);
+    // Se usciva il giocatore che stava generando la foto, passa al successivo.
+    const gen = lobby.trial && lobby.trial.fotoGen;
+    if (gen && !gen.done && gen.socketId === socket.id) assignFotoGenerator(lobby, lobby.trial);
 
     if (lobby.players.size === 0) {
       clearActiveTimer(lobby);
@@ -742,6 +940,12 @@ function createLobbyManager(io) {
   function safe(socket, label, fn) {
     return (...args) => {
       try {
+        const lobby = currentLobby(socket);
+        if (lobby) lobby.lastActivity = Date.now();
+        // Il payload deve essere un oggetto semplice: null, stringhe, array o
+        // numeri diventano {} (i default dei parametri coprono solo undefined).
+        const first = args[0];
+        if (first === null || typeof first !== 'object' || Array.isArray(first)) args[0] = {};
         fn(...args);
       } catch (err) {
         console.error(`[The Judgement] Errore gestendo '${label}':`, err);
@@ -760,12 +964,49 @@ function createLobbyManager(io) {
     socket.on(EVENTS.ACCUSA_SUBMIT, safe(socket, EVENTS.ACCUSA_SUBMIT, (payload) => handleAccusaSubmit(socket, payload)));
     socket.on(EVENTS.DIFESA_SUBMIT, safe(socket, EVENTS.DIFESA_SUBMIT, (payload) => handleDifesaSubmit(socket, payload)));
     socket.on(EVENTS.IMPREVISTO_GIORNALISTA_SUBMIT, safe(socket, EVENTS.IMPREVISTO_GIORNALISTA_SUBMIT, (payload) => handleGiornalistaSubmit(socket, payload)));
+    socket.on(EVENTS.TRIAL_FOTO_RESULT, safe(socket, EVENTS.TRIAL_FOTO_RESULT, (payload) => handleFotoResult(socket, payload)));
     socket.on(EVENTS.VOTO_CAST, safe(socket, EVENTS.VOTO_CAST, (payload) => handleVotoCast(socket, payload)));
     socket.on(EVENTS.REMATCH_CAST, safe(socket, EVENTS.REMATCH_CAST, (payload) => handleRematchCast(socket, payload)));
     socket.on('disconnect', safe(socket, 'disconnect', () => handleDisconnect(socket)));
   }
 
-  return { attach, lobbies };
+  // ---------------------------------------------------------------------
+  // Pulizia periodica: lobby inattive e contatori scaduti
+  // ---------------------------------------------------------------------
+
+  function closeLobby(lobby, message) {
+    clearActiveTimer(lobby);
+    lobbies.delete(lobby.code); // prima di disconnettere: handleDisconnect non trova più la lobby
+    io.to(lobby.code).emit(EVENTS.ERROR, { message });
+    for (const id of [...lobby.players.keys()]) {
+      const s = io.sockets.sockets.get(id);
+      if (s) {
+        s.data.lobbyCode = null;
+        s.leave(lobby.code);
+        s.disconnect(true);
+      }
+    }
+    lobby.players.clear();
+    lobby.trial = null;
+    lobby.match = null;
+  }
+
+  function sweep() {
+    const now = Date.now();
+    for (const lobby of [...lobbies.values()]) {
+      if (now - lobby.lastActivity > LIMITS.lobbyInactivityCloseMs) {
+        closeLobby(lobby, 'Il tribunale è stato chiuso per inattività.');
+      }
+    }
+    for (const [ip, e] of joinFailures) {
+      if (now >= e.resetAt) joinFailures.delete(ip);
+    }
+  }
+
+  const sweeper = setInterval(sweep, 60 * 1000);
+  sweeper.unref(); // non tiene in vita il processo
+
+  return { attach, lobbies, sweep };
 }
 
 module.exports = { createLobbyManager };
