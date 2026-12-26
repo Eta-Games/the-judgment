@@ -6,7 +6,7 @@ const JUDGEMENT_CONFIG = {
   // Indirizzo fisso del server (Tailscale Funnel, porta 8443). Vuoto = modalità
   // demo locale. Il campo "server" nell'interfaccia resta nascosto: si
   // precompila da solo con questo valore (vedi server-discovery.js).
-  DEFAULT_SERVER_URL: 'https://nas.tail16ace7.ts.net:8443',
+  DEFAULT_SERVER_URL: "https://nas.tail16ace7.ts.net:8443",
 
   // Non serve più: con Funnel l'indirizzo non cambia, quindi niente Gist.
   // Lascia vuoto (se lo imposti, ha la precedenza su DEFAULT_SERVER_URL).
