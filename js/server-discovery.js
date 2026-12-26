@@ -1,7 +1,6 @@
 // Se configurato (JUDGEMENT_CONFIG.SERVER_DISCOVERY_URL), all'avvio legge
 // l'indirizzo del server pubblicato dal backend su un Gist GitHub pubblico
-// (vedi backend/kitab/cloudflare-tunnel.sh + publish-gist.js) e lo usa in
-// automatico. Il campo "server" non è mai visibile nell'interfaccia: chi
+// e lo usa in automatico. Il campo "server" non è mai visibile nell'interfaccia: chi
 // gioca deve solo inserire il proprio nome.
 //
 // Se la scoperta fallisce (Gist non raggiungibile, non configurato,

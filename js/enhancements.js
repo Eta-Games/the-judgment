@@ -312,13 +312,13 @@
 
       if (endsAt && endsAt !== st.endsAt && !paused) {
         st.endsAt = endsAt;
-        st.total = Math.max(1000, endsAt - Date.now());
+        st.total = Math.max(1000, endsAt - JudgementSocket.now());
         st.lastWhole = null;
       }
 
       const remaining = paused
         ? parseInt(el.dataset.remainingMs, 10) || 0
-        : Math.max(0, st.endsAt - Date.now());
+        : Math.max(0, st.endsAt - JudgementSocket.now());
 
       const pct = st.total ? Math.max(0, Math.min(100, (remaining / st.total) * 100)) : 0;
       st.bar.classList.add('active');

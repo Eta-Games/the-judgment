@@ -62,6 +62,7 @@ const JUDGEMENT_CONFIG = {
     REMATCH_PHASE: 'match:rematch_phase',
     LOBBY_RETURN: 'lobby:return',
     // Foto-prova generata da UN solo client (il più veloce a rispondere al ping)
+    TIME_SYNC: 'time:sync',
     NET_PING: 'net:ping',
     TRIAL_FOTO_PREPARE: 'trial:foto_prepare',
     TRIAL_FOTO_GENERATE: 'trial:foto_generate',

@@ -1,7 +1,7 @@
 # The Judgement — client
 
 Client statico (HTML/CSS/JS vanilla, nessun bundler) pensato per GitHub Pages.
-Si collega a un server Socket.IO esterno (il tuo server Debian configurato con Kitab)
+Si collega a un server Socket.IO esterno (il server del branch `server`, su Arch Linux)
 oppure, se il campo "server" viene lasciato vuoto, gira in **modalità demo locale**
 con un finto backend in-memory (`js/mock-server.js`) per testare tutta l'interfaccia
 senza bisogno del backend reale.
@@ -48,7 +48,7 @@ backend e passa `esitoFinale` già pronto dentro l'evento `trial:verdict`.
 
 ## Prossimi passi
 
-- Collegare al vero server Debian (Kitab) inserendo il suo indirizzo WebSocket nel
+- Collegare il server Arch inserendo il suo indirizzo WebSocket nel
   campo "server" — nessuna modifica al codice necessaria.
 - Aggiungere autenticazione/anti-spam sul deposito accuse quando il backend è pronto.
 - Persistenza dello storico processi (facoltativa) per una vista "archivio casi".

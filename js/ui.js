@@ -92,7 +92,7 @@ const UI = (() => {
     if (el.dataset.paused === '1') {
       seconds = Math.ceil(parseInt(el.dataset.remainingMs, 10) / 1000);
     } else {
-      seconds = Math.max(0, Math.ceil((parseInt(el.dataset.endsAt, 10) - Date.now()) / 1000));
+      seconds = Math.max(0, Math.ceil((parseInt(el.dataset.endsAt, 10) - JudgementSocket.now()) / 1000));
     }
     el.textContent = isNaN(seconds) ? '--' : seconds + 's';
   }
@@ -103,7 +103,7 @@ const UI = (() => {
     tickTimerElement(document.getElementById('matchend-timer'));
     tickTimerElement(document.getElementById('verdict-timer'));
     tickTimerElement(document.getElementById('rivincta-timer'));
-  }, 500);
+  }, 100);
 
   function showCountdown(endsAt) {
     const wrap = document.getElementById('lobby-countdown-status');
@@ -162,6 +162,7 @@ const UI = (() => {
   function showAccusaTurn(imputatoNome, endsAt) {
     document.getElementById('accusa-target-name').textContent = imputatoNome;
     document.getElementById('accusa-writer').classList.remove('hidden');
+    document.getElementById('evidence-imprevisto-card').classList.add('hidden');
     document.getElementById('accusa-waiting').classList.add('hidden');
     document.getElementById('evidence-accusa-card').classList.add('hidden');
     document.getElementById('evidence-difesa-card').classList.add('hidden');
@@ -172,6 +173,7 @@ const UI = (() => {
   function showAccusaWaiting() {
     document.getElementById('accusa-writer').classList.add('hidden');
     document.getElementById('accusa-waiting').classList.remove('hidden');
+    document.getElementById('evidence-imprevisto-card').classList.add('hidden');
     document.getElementById('evidence-accusa-card').classList.add('hidden');
     document.getElementById('evidence-difesa-card').classList.add('hidden');
     document.getElementById('trial-timer').textContent = '--';
@@ -189,7 +191,7 @@ const UI = (() => {
   }
 
   function setPhase(phase) {
-    const map = { accusa: 'accusa', difesa: 'difesa', imprevisto: 'imprevisto', voto: 'voto della giuria', ai: 'giudizio AI' };
+    const map = { accusa: 'accusa', difesa: 'difesa', 'difesa-imputato': 'difesa', 'difesa-attesa': 'difesa', 'imprevisto-attesa': 'imprevisto', 'imprevisto-giornalista': 'imprevisto', imprevisto: 'imprevisto', voto: 'voto della giuria', ai: 'giudizio AI' };
     document.getElementById('trial-phase-label').textContent = map[phase] || phase;
 
     document.getElementById('defense-writer').classList.toggle('hidden', phase !== 'difesa-imputato');

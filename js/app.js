@@ -57,11 +57,11 @@
     UI.setHomeError('');
 
     const serverUrl = document.getElementById('input-server-url').value.trim();
+    if (!gameEventsBound) { bindGameEvents(); gameEventsBound = true; }
     JudgementSocket.connect({
       serverUrl, nickname: myNickname, joinCode, pubblica,
       onStatusChange: UI.setConnectionStatus,
     });
-    if (!gameEventsBound) { bindGameEvents(); gameEventsBound = true; }
   }
 
   // --- Controllo raggiungibilità server (prima della connessione) --------
@@ -99,7 +99,14 @@
 
 
   function bindGameEvents() {
+    // Il server può ripulire il nome: fa fede il suo, o l'imputato non si riconosce.
+    const syncNickname = (players) => {
+      const me = players.find((p) => p.id === JudgementSocket.getMyId());
+      if (me) myNickname = me.nome;
+    };
+
     JudgementSocket.on(E.LOBBY_JOINED, ({ code, players }) => {
+      syncNickname(players);
       UI.renderLobby(code, players);
       UI.hideCountdown();
       UI.showView('lobby');
@@ -143,6 +150,7 @@
     JudgementSocket.on(E.TRIAL_STARTED, (data) => {
       iAmImputato = data.imputato === myNickname;
       myVote = null;
+      document.getElementById('input-difesa').value = '';
       UI.renderTrialAccusa(data);
       document.getElementById('evidence-difesa-card').classList.add('hidden');
       UI.setPhase(iAmImputato ? 'difesa-imputato' : 'difesa-attesa');
