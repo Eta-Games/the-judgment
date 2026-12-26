@@ -206,6 +206,14 @@ async function toVoting(n, opts = {}) {
     } finally { SERVER.groqApiKey = saved; }
   });
 
+  await test('se esce l\'accusatore dopo l\'accusa, il processo continua', async () => {
+    const { players, lobby, accuser } = await toVoting(4);
+    const trial = lobby.trial;
+    accuser.disconnect();
+    assert.strictEqual(lobby.trial, trial);
+    assert.ok(players.length === 4);
+  });
+
   console.log('foto-prova: un solo generatore');
   const GOOD = 'https://user.uploads.dev/foto.png';
   await test('genera solo il giocatore col ping più basso, poi l\'URL arriva a tutti', async () => {

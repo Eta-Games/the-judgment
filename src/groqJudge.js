@@ -206,7 +206,11 @@ async function callGroq({ system, user, maxTokens, temperature, timeoutMs }) {
       body: JSON.stringify({
         model: SERVER.groqModel,
         temperature: temperature ?? 0.7,
-        max_tokens: maxTokens || 400,
+        // I modelli gpt-oss "ragionano" prima di rispondere e quei token contano
+        // nel limite: sforzo basso (più veloce) e margine per la risposta.
+        ...(SERVER.groqModel.startsWith('openai/gpt-oss')
+          ? { max_completion_tokens: (maxTokens || 400) + 800, reasoning_effort: 'low', include_reasoning: false }
+          : { max_tokens: maxTokens || 400 }),
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },
@@ -244,6 +248,7 @@ async function judge({ accusa, difesa, votiGiuria, imprevisto }) {
       user: buildUserPrompt(accusa, difesa, votiGiuria, imprevisto),
       maxTokens: 400,
       temperature: 0.35,
+      timeoutMs: 5000, // oltre, verdetto di ripiego: meglio che restare appesi
     });
     if (error) return fallbackVerdict(error, votiGiuria);
 

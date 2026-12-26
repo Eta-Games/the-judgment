@@ -2,8 +2,7 @@
 
 L'installer configura tutto sul server: dipendenze, utente dedicato, servizio
 systemd e accesso da internet tramite **Tailscale Funnel**. Pensato per Arch
-Linux e derivate (Manjaro, EndeavourOS, CachyOS…); Debian/Ubuntu funzionano
-come ripiego.
+Linux e derivate (Manjaro, EndeavourOS, CachyOS…).
 
 ## Requisiti
 

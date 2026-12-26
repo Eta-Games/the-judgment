@@ -91,6 +91,10 @@ io.on('connection', (socket) => {
     return undefined; // pacchetto scartato
   });
 
+  socket.on(EVENTS.TIME_SYNC, (ack) => {
+    if (typeof ack === 'function') ack(Date.now());
+  });
+
   lobbyManager.attach(socket);
 });
 

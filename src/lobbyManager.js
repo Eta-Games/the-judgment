@@ -317,7 +317,7 @@ function createLobbyManager(io) {
 
   function startRound(lobby) {
     const match = lobby.match;
-    if (!match) return;
+    if (!match || lobbies.get(lobby.code) !== lobby) return;
 
     if (match.roundIndex >= match.order.length) {
       endMatch(lobby);
@@ -889,6 +889,8 @@ function createLobbyManager(io) {
     if (lobby.players.size === 0) {
       clearActiveTimer(lobby);
       lobbies.delete(lobby.code);
+      lobby.trial = null; // ferma i setTimeout ancora in coda
+      lobby.match = null;
       return;
     }
 
@@ -897,7 +899,12 @@ function createLobbyManager(io) {
       broadcastSettings(lobby);
     }
 
-    if (lobby.trial && (lobby.trial.imputatoId === socket.id || lobby.trial.accusatoreId === socket.id)) {
+    // Il round si interrompe solo se chi esce serve ancora: l'imputato prima del
+    // verdetto, l'accusatore finché non ha depositato l'accusa.
+    const perso = lobby.trial && !lobby.trial.revealed
+      && (lobby.trial.imputatoId === socket.id
+        || (lobby.trial.accusatoreId === socket.id && lobby.activePhase === 'accusa'));
+    if (perso) {
       clearActiveTimer(lobby);
       lobby.trial = null;
       io.to(lobby.code).emit(EVENTS.ERROR, {

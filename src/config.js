@@ -51,6 +51,7 @@ const EVENTS = {
   REMATCH_PHASE: 'match:rematch_phase',
   LOBBY_RETURN: 'lobby:return',
   // Foto-prova generata da UN solo client (quello con il ping più basso):
+  TIME_SYNC: 'time:sync', // client -> server con ack: allinea gli orologi
   NET_PING: 'net:ping', // server -> client con ack, per misurare il ping
   TRIAL_FOTO_PREPARE: 'trial:foto_prepare', // server -> client scelto a inizio round: scaldati
   TRIAL_FOTO_GENERATE: 'trial:foto_generate', // server -> client scelto
@@ -74,10 +75,10 @@ const TIMERS = {
   imprevistoChance: 0.35, // probabilità che scatti un imprevisto dopo la difesa
   imprevistoGiornalistaSeconds: 45, // tempo per il "giornalista" di riempire gli spazi vuoti
   // piccoli ritardi "cinematografici" per far respirare la UI
-  postDifesaDelayMs: 600,
-  postImprevistoDelayMs: 1800,
-  aiJudgingDelayMs: 1500,
-  nextRoundDelayMs: 2500,
+  postDifesaDelayMs: 100,
+  postImprevistoDelayMs: 500, // il reveal resta a schermo anche durante il voto
+  aiJudgingDelayMs: 0,        // l'attesa di Groq basta e avanza
+  nextRoundDelayMs: 800,
 };
 
 const LIMITS = {
@@ -130,7 +131,10 @@ const SERVER = {
   allowAnyOrigin,
   allowedOrigins: allowAnyOrigin ? [] : rawOrigins,
   groqApiKey: (process.env.GROQ_API_KEY || '').trim(),
-  groqModel: (process.env.GROQ_MODEL || 'llama-3.3-70b-versatile').trim(),
+  groqModel: (process.env.GROQ_MODEL || 'openai/gpt-oss-120b')
+    .trim()
+    // Modello spento da Groq il 16/08/2026: chi lo ha ancora nel .env passa al sostituto.
+    .replace(/^llama-3\.3-70b-versatile$/, 'openai/gpt-oss-120b'),
   // Provider per le immagini della foto-prova:
   //  - 'perchance'    : il server manda il prompt, il CLIENT genera l'immagine
   //                     con l'API browser di Perchance (iframe + postMessage)

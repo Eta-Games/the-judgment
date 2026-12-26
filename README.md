@@ -124,8 +124,7 @@ sistema dedicato e un servizio systemd (riavvio automatico), poi pubblica il
 server con **Tailscale Funnel** su un indirizzo HTTPS fisso del tipo
 `https://<nodo>.<tailnet>.ts.net:8443`. Nessuna porta da aprire sul router,
 funziona anche dietro CG-NAT, e convive con eventuali Funnel che hai già (usa
-una porta libera tra 443/8443/10000). Debian/Ubuntu restano supportati come
-ripiego.
+una porta libera tra 443/8443/10000).
 
 ## Immagini (Perchance)
 

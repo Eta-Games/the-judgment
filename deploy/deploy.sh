@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================================
 #  Installer del server "The Judgement" per Arch Linux
-#          (e derivate: Manjaro, EndeavourOS, CachyOS...; Debian/Ubuntu
-#          supportati come ripiego)
+#          (e derivate: Manjaro, EndeavourOS, CachyOS...)
 # ============================================================================
 #
 # Uso:
@@ -27,7 +26,7 @@
 #   DEPLOY_PORT=3000                       porta locale del server Node
 #   DEPLOY_FUNNEL_PORT=8443                porta pubblica del Funnel (443|8443|10000)
 #   DEPLOY_GROQ_API_KEY=...
-#   DEPLOY_GROQ_MODEL=llama-3.3-70b-versatile
+#   DEPLOY_GROQ_MODEL=openai/gpt-oss-120b
 #   DEPLOY_ALLOWED_ORIGIN=https://tuonome.github.io
 #   DEPLOY_LAN=1                           ascolta anche in LAN (HOST=0.0.0.0)
 #   DEPLOY_INSTALL_DIR=/opt/the-judgement-server
@@ -43,7 +42,6 @@ SERVICE_NAME="the-judgement"
 SERVICE_USER="judgement"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 NONINTERACTIVE="${DEPLOY_NONINTERACTIVE:-0}"
-PKG=""
 
 log()  { echo -e "[deploy] $*"; }
 warn() { echo -e "[deploy] ATTENZIONE: $*" >&2; }
@@ -88,17 +86,8 @@ detect_os() {
   pretty="$(. /etc/os-release; echo "${PRETTY_NAME:-${NAME:-Linux}}")"
 
   case "$ids" in
-    *" arch "*)
-      PKG="pacman"
-      log "Distribuzione rilevata: ${pretty} (Arch Linux o derivata)"
-      ;;
-    *" debian "*|*" ubuntu "*)
-      PKG="apt"
-      log "Distribuzione rilevata: ${pretty} (ripiego Debian/Ubuntu)"
-      ;;
-    *)
-      die "distribuzione '${pretty}' non supportata. L'installer è pensato per Arch Linux (pacman); Debian/Ubuntu come ripiego."
-      ;;
+    *" arch "*) log "Distribuzione rilevata: ${pretty}" ;;
+    *) die "distribuzione '${pretty}' non supportata: serve Arch Linux o una derivata." ;;
   esac
 }
 
@@ -108,22 +97,10 @@ detect_os() {
 
 install_dependencies() {
   log "Installo le dipendenze di sistema..."
-  case "$PKG" in
-    pacman)
-      # Nessun `pacman -Sy` da solo: sull'Arch aggiornare solo i database
-      # senza aggiornare il sistema può causare "partial upgrade".
-      pacman -S --needed --noconfirm nodejs npm rsync curl jq tailscale \
-        || die "installazione pacchetti fallita. Se i database sono vecchi esegui prima: sudo pacman -Syu"
-      ;;
-    apt)
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get update -y
-      apt-get install -y --no-install-recommends curl ca-certificates rsync jq
-      apt-get install -y --no-install-recommends nodejs npm
-      command -v tailscale >/dev/null 2>&1 \
-        || die "Tailscale non è installato. Installalo da https://tailscale.com/download/linux e rilancia."
-      ;;
-  esac
+  # Nessun `pacman -Sy` da solo: sull'Arch aggiornare solo i database
+  # senza aggiornare il sistema può causare "partial upgrade".
+  pacman -S --needed --noconfirm nodejs npm rsync curl jq tailscale \
+    || die "installazione pacchetti fallita. Se i database sono vecchi esegui prima: sudo pacman -Syu"
 
   command -v node >/dev/null 2>&1 || die "Node.js non trovato dopo l'installazione."
   local major
@@ -281,7 +258,7 @@ write_env_file() {
   local port groq_key groq_model origin lan host
 
   prompt port "Porta locale del server Node" "${DEPLOY_PORT:-3000}"
-  prompt groq_model "Modello Groq per il giudice AI" "${DEPLOY_GROQ_MODEL:-llama-3.3-70b-versatile}"
+  prompt groq_model "Modello Groq per il giudice AI" "${DEPLOY_GROQ_MODEL:-openai/gpt-oss-120b}"
   prompt origin "Origine consentita (URL GitHub Pages, es. https://tuonome.github.io — o * per test)" "${DEPLOY_ALLOWED_ORIGIN:-*}"
   # L'Origin del browser non ha percorso: tolgo tutto dopo l'host.
   [ "$origin" = "*" ] || origin="$(printf '%s' "$origin" | sed -E 's#^(https?://[^/]+).*#\1#')"
