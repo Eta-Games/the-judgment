@@ -476,7 +476,7 @@ need_env_readable() {
 
 cmd_status() {
   need_env_readable
-  systemctl list-unit-files 2>/dev/null | grep -q "${SERVICE_NAME}.service" \
+  [ -f "$SERVICE_FILE" ] \
     || die "il servizio non risulta installato. Esegui: sudo bash deploy/deploy.sh install"
   systemctl --no-pager status "$SERVICE_NAME" || true
   echo
