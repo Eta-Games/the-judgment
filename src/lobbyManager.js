@@ -14,6 +14,7 @@ const { generateCode, sanitizeText, sanitizeNickname, nameKey, allowCooldown, pi
 const groqJudge = require('./groqJudge');
 const { pickGiornalistaTemplate, composeGiornalistaText } = require('./imprevisti');
 const { prepareEvidenceImage, validateImageUrl } = require('./imageGen');
+const { aggiornaFoto, riceviBozza } = require('./bozza');
 const crypto = require('crypto');
 
 function shuffle(array) {
@@ -372,7 +373,7 @@ function createLobbyManager(io) {
     // l'accusa parte la scena di Lia e subito dopo la generazione
     // dell'immagine sul giocatore già scelto, in parallelo alla difesa.
     if (trial.imprevistoPlan && trial.imprevistoPlan.tipo === 'foto') {
-      trial.fotoPrefetch = prefetchFoto(lobby, trial);
+      aggiornaFoto(trial, text, (testo) => prefetchFoto(lobby, trial, testo));
     }
 
     const imputato = lobby.players.get(trial.imputatoId);
@@ -505,10 +506,10 @@ function createLobbyManager(io) {
   // pronta, manda ai client un evento "silenzioso" di preload: il browser
   // scarica già l'immagine in background (senza mostrarla), così quando
   // arriva la vera rivelazione l'immagine è già in cache e appare istantanea.
-  function prefetchFoto(lobby, trial) {
-    return withTimeout(groqJudge.describePhoto({ accusa: trial.accusa, difesa: null }), 30000, null)
+  function prefetchFoto(lobby, trial, testo) {
+    return withTimeout(groqJudge.describePhoto({ accusa: testo, difesa: null }), 30000, null)
       .then((risultato) => {
-        if (!lobby.trial || lobby.trial !== trial) return risultato;
+        if (!lobby.trial || lobby.trial !== trial || trial.bozza !== testo) return risultato;
         const image = risultato && risultato.image;
         if (image && image.imageUrl) {
           io.to(lobby.code).emit(EVENTS.TRIAL_IMPREVISTO_FOTO_PRELOAD, { imageUrl: image.imageUrl });
@@ -969,6 +970,10 @@ function createLobbyManager(io) {
     socket.on(EVENTS.LOBBY_START_NOW, safe(socket, EVENTS.LOBBY_START_NOW, () => handleStartNow(socket)));
     socket.on(EVENTS.LOBBY_PAUSE_TOGGLE, safe(socket, EVENTS.LOBBY_PAUSE_TOGGLE, () => handlePauseToggle(socket)));
     socket.on(EVENTS.ACCUSA_SUBMIT, safe(socket, EVENTS.ACCUSA_SUBMIT, (payload) => handleAccusaSubmit(socket, payload)));
+    socket.on('accusa:bozza', safe(socket, 'accusa:bozza', (payload) => {
+      const lobby = currentLobby(socket);
+      riceviBozza(lobby, socket.id, payload, (testo) => prefetchFoto(lobby, lobby.trial, testo));
+    }));
     socket.on(EVENTS.DIFESA_SUBMIT, safe(socket, EVENTS.DIFESA_SUBMIT, (payload) => handleDifesaSubmit(socket, payload)));
     socket.on(EVENTS.IMPREVISTO_GIORNALISTA_SUBMIT, safe(socket, EVENTS.IMPREVISTO_GIORNALISTA_SUBMIT, (payload) => handleGiornalistaSubmit(socket, payload)));
     socket.on(EVENTS.TRIAL_FOTO_RESULT, safe(socket, EVENTS.TRIAL_FOTO_RESULT, (payload) => handleFotoResult(socket, payload)));
